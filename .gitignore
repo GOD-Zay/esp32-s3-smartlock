@@ -1,0 +1,19 @@
+# Build outputs & ESP-IDF generated files
+codex/firmware/*/build/
+codex/firmware/*/managed_components/
+codex/firmware/*/sdkconfig
+codex/firmware/*/sdkconfig.old
+
+# Python virtual environment, caches, and local agent skills
+codex/tools/venv/
+codex/tools/pip-cache/
+codex/.agents/
+**/__pycache__/
+*.pyc
+*.pyo
+
+# Local task briefs & temporary logs
+antigravity/docs/codex_task_*.md
+*.log
+.env
+secrets.json

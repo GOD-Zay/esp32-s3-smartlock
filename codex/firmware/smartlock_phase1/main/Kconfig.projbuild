@@ -1,0 +1,88 @@
+menu "SmartLock Phase 1 Configuration"
+
+    config SMARTLOCK_SERVO_GPIO
+        int "Servo PWM GPIO"
+        default 2
+        range 0 48
+        help
+            GPIO connected to MG996R PWM signal line. Defaults to GPIO2 to avoid
+            ESP32-S3-N16R8-CAM camera pins (e.g. GPIO4 SIOD) and Octal PSRAM (35-37).
+
+    config SMARTLOCK_SERVO_MAX_ANGLE
+        int "Servo Max Travel Angle (180 for MG996R, 270 for DS3218 PRO)"
+        default 270
+        range 180 270
+        help
+            Full-scale angle corresponding to 2500us pulse width. Use 270 for DS3218 PRO 270 deg.
+
+    config SMARTLOCK_SERVO_STANDBY_ANGLE
+        int "Servo Standby Angle (degrees)"
+        default 0
+        range 0 270
+
+    config SMARTLOCK_SERVO_PRESS_ANGLE
+        int "Servo Unlock/Pull Angle (degrees)"
+        default 180
+        range 0 270
+        help
+            For bottom pull-wire setup with Ø20mm 25T round disc, ~180 deg pulls ~31mm (adjust by test).
+
+    config SMARTLOCK_SERVO_HOLD_MS
+        int "Servo Hold Time (ms)"
+        default 1500
+        range 300 5000
+
+    config SMARTLOCK_BLE_UUID_HEX
+        string "Target iBeacon UUID (32 hex chars, no dashes)"
+        default "FDA50693A4E24FB1AFCFC6EB07647825"
+        help
+            16-byte iBeacon Proximity UUID in uppercase/lowercase hex without hyphens.
+
+    config SMARTLOCK_BLE_MAJOR
+        int "Target iBeacon Major"
+        default 1001
+        range 0 65535
+
+    config SMARTLOCK_BLE_MINOR
+        int "Target iBeacon Minor"
+        default 1
+        range 0 65535
+
+    config SMARTLOCK_BLE_RSSI_THRESHOLD
+        int "Minimum RSSI Threshold (dBm)"
+        default -58
+        range -90 -35
+
+    config SMARTLOCK_BLE_WINDOW_SEC
+        int "BLE Presence Validity Window (seconds)"
+        default 5
+        range 5 120
+
+    config SMARTLOCK_BOOT_BTN_SIMULATE_FACE
+        bool "Desktop Bring-Up: BOOT button (GPIO0) simulates Face Verified"
+        default y
+        help
+            Enable on dev boards without a camera (such as GOOUUU ESP32-S3-N16R8 V3)
+            so pressing BOOT triggers face_verified=true for end-to-end testing.
+
+    config SMARTLOCK_BOOT_BYPASS_BLE_TEST
+        bool "Desktop Bring-Up: BOOT button triggers servo directly (bypass BLE)"
+        default n
+        help
+            Temporary desktop test mode: pressing BOOT triggers one servo unlock
+            cycle immediately without waiting for phone iBeacon match.
+
+    config SMARTLOCK_WIFI_AP_SSID
+        string "Camera preview Wi-Fi SSID"
+        default "ESP32-SmartLock"
+        help
+            SSID of the camera preview SoftAP. Up to 32 bytes.
+
+    config SMARTLOCK_WIFI_AP_PASSWORD
+        string "Camera preview Wi-Fi password"
+        default "12345678"
+        help
+            WPA2-PSK password for the camera preview SoftAP. Must be 8 to 63
+            characters.
+
+endmenu
