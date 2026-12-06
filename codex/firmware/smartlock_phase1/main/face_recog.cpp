@@ -32,8 +32,8 @@ static constexpr int FACE_IDLE_POLL_MS = 800;
 static constexpr size_t FACE_IMAGE_BYTES = 320 * 240 * 3;
 static constexpr float FACE_MATCH_THRESHOLD = 0.45f;
 static constexpr int FACE_STREAM_POLL_MS = 500;
-static constexpr int FACE_LOST_POLLS_TO_REARM = 2;
-static constexpr int64_t FACE_REARM_COOLDOWN_US = 3500 * 1000LL;
+static constexpr int FACE_LOST_POLLS_TO_REARM = 1;
+static constexpr int64_t FACE_REARM_COOLDOWN_US = 2000 * 1000LL;
 
 static SemaphoreHandle_t s_face_mutex;
 static portMUX_TYPE s_count_lock = portMUX_INITIALIZER_UNLOCKED;
