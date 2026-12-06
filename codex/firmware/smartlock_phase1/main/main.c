@@ -107,7 +107,7 @@ static void smartlock_control_task(void *arg)
 #if CONFIG_SMARTLOCK_BOOT_BYPASS_BLE_TEST
     ESP_LOGI(TAG, "Control loop started (TEST MODE: press BOOT to trigger servo directly)");
 #else
-    ESP_LOGI(TAG, "Control loop started (polling every 500 ms)");
+    ESP_LOGI(TAG, "Control loop started (polling every 50 ms)");
 #endif
 
     while (1) {
@@ -139,7 +139,7 @@ static void smartlock_control_task(void *arg)
         }
 #endif
 
-        vTaskDelay(pdMS_TO_TICKS(100));
+        vTaskDelay(pdMS_TO_TICKS(50));
     }
 }
 

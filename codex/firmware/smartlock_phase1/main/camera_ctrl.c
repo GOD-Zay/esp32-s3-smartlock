@@ -26,6 +26,39 @@ static SemaphoreHandle_t s_rgb_scratch_mutex;
 static uint8_t *s_jpeg_scratch;
 static uint8_t *s_rgb_scratch;
 
+static inline uint8_t clamp_rgb_component(int value)
+{
+    if (value < 0) {
+        return 0;
+    }
+    if (value > 255) {
+        return 255;
+    }
+    return (uint8_t)value;
+}
+
+static void yuv422_to_rgb888_direct(const uint8_t *yuv, uint8_t *rgb, size_t pixel_count)
+{
+    const size_t pair_count = pixel_count / 2;
+
+    for (size_t i = 0; i < pair_count; i++) {
+        const int y0 = (int)yuv[0] - 16;
+        const int u = (int)yuv[1] - 128;
+        const int y1 = (int)yuv[2] - 16;
+        const int v = (int)yuv[3] - 128;
+
+        rgb[0] = clamp_rgb_component((298 * y0 + 409 * v + 128) >> 8);
+        rgb[1] = clamp_rgb_component((298 * y0 - 100 * u - 208 * v + 128) >> 8);
+        rgb[2] = clamp_rgb_component((298 * y0 + 516 * u + 128) >> 8);
+        rgb[3] = clamp_rgb_component((298 * y1 + 409 * v + 128) >> 8);
+        rgb[4] = clamp_rgb_component((298 * y1 - 100 * u - 208 * v + 128) >> 8);
+        rgb[5] = clamp_rgb_component((298 * y1 + 516 * u + 128) >> 8);
+
+        yuv += 4;
+        rgb += 6;
+    }
+}
+
 static void yuv422_denoise_chroma_vertical(uint8_t *buf, size_t width, size_t height)
 {
     if (buf == NULL || width < 2 || height < 3 || width > CAMERA_FRAME_WIDTH) {
@@ -359,28 +392,14 @@ esp_err_t camera_ctrl_capture_rgb888(uint8_t *rgb888_buf, int *out_w, int *out_h
     size_t frame_len = fb->len;
     size_t frame_width = fb->width;
     size_t frame_height = fb->height;
-    pixformat_t frame_format = fb->format;
     memcpy(s_rgb_scratch, fb->buf, frame_len);
     esp_camera_fb_return(fb);
     xSemaphoreGive(s_camera_mutex);
 
     yuv422_denoise_chroma_vertical(s_rgb_scratch, frame_width, frame_height);
-
-    bool converted = fmt2rgb888(s_rgb_scratch, frame_len, frame_format, rgb888_buf);
-    if (converted) {
-        size_t rgb_bytes = frame_width * frame_height * 3;
-        for (size_t i = 0; i < rgb_bytes; i += 3) {
-            uint8_t red = rgb888_buf[i];
-            rgb888_buf[i] = rgb888_buf[i + 2];
-            rgb888_buf[i + 2] = red;
-        }
-    }
+    yuv422_to_rgb888_direct(s_rgb_scratch, rgb888_buf, frame_width * frame_height);
     xSemaphoreGive(s_rgb_scratch_mutex);
 
-    if (!converted) {
-        ESP_LOGE(TAG, "YUV422 to RGB888 conversion failed");
-        return ESP_FAIL;
-    }
     *out_w = (int)frame_width;
     *out_h = (int)frame_height;
     return ESP_OK;

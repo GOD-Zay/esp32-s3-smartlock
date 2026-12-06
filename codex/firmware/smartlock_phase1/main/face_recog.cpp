@@ -6,16 +6,19 @@
 #include <sys/stat.h>
 #include <vector>
 
+#include "ble_ibeacon_scan.h"
 #include "camera_ctrl.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_spiffs.h"
+#include "esp_timer.h"
 #include "face_hook.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "human_face_detect.hpp"
 #include "human_face_recognition.hpp"
+#include "sdkconfig.h"
 #include "usb_preview.h"
 
 static const char *TAG = "face_recog";
@@ -23,10 +26,12 @@ static const char *DB_PATH = "/spiffs/face.db";
 static constexpr int FACE_TASK_STACK = 10240;
 static constexpr int FACE_TASK_CORE = 1;
 static constexpr int FACE_TASK_PRIORITY = 3;
-static constexpr int FACE_POLL_MS = 1200;
+static constexpr int FACE_TURBO_POLL_MS = 120;
+static constexpr int FACE_IDLE_POLL_MS = 800;
 static constexpr size_t FACE_IMAGE_BYTES = 320 * 240 * 3;
 static constexpr float FACE_MATCH_THRESHOLD = 0.5f;
-static constexpr int FACE_LOST_POLLS_TO_REARM = 3;
+static constexpr int FACE_LOST_POLLS_TO_REARM = 2;
+static constexpr int64_t FACE_REARM_COOLDOWN_US = 3500 * 1000LL;
 
 static SemaphoreHandle_t s_face_mutex;
 static portMUX_TYPE s_count_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -34,9 +39,17 @@ static int s_enrolled_count;
 static bool s_initialized;
 static bool s_event_latched;
 static int s_face_lost_polls;
+static int64_t s_last_match_us;
 static uint8_t *s_rgb888_buf;
 static HumanFaceDetect *s_detector;
 static HumanFaceRecognizer *s_recognizer;
+
+static int face_poll_interval_ms(void)
+{
+    return ble_ibeacon_is_valid((uint32_t)CONFIG_SMARTLOCK_BLE_WINDOW_SEC)
+               ? FACE_TURBO_POLL_MS
+               : FACE_IDLE_POLL_MS;
+}
 
 static void set_message(char *msg_buf, size_t msg_len, const char *message)
 {
@@ -74,59 +87,64 @@ static void face_recog_task(void *arg)
     ESP_LOGI(TAG, "Face recognition task started on core %d", FACE_TASK_CORE);
 
     while (true) {
+        const int poll_ms = face_poll_interval_ms();
         if (face_recog_enrolled_count() <= 0) {
-            vTaskDelay(pdMS_TO_TICKS(FACE_POLL_MS));
+            vTaskDelay(pdMS_TO_TICKS(poll_ms));
             continue;
         }
 
         if (xSemaphoreTake(s_face_mutex, pdMS_TO_TICKS(2000)) != pdTRUE) {
-            vTaskDelay(pdMS_TO_TICKS(FACE_POLL_MS));
+            vTaskDelay(pdMS_TO_TICKS(poll_ms));
             continue;
         }
 
         dl::image::img_t image = {};
         std::list<dl::detect::result_t> *detections = nullptr;
         std::vector<dl::recognition::result_t> results;
+        int64_t inference_start_us = esp_timer_get_time();
         if (capture_and_detect(&image, &detections) &&
             detections != nullptr && !detections->empty()) {
             results = s_recognizer->recognize(image, *detections);
         }
+        int64_t inference_ms = (esp_timer_get_time() - inference_start_us) / 1000;
 
         char status[160];
         if (!results.empty() && results.front().similarity > FACE_MATCH_THRESHOLD) {
             s_face_lost_polls = 0;
+            s_last_match_us = esp_timer_get_time();
             const dl::recognition::result_t &match = results.front();
-            snprintf(status, sizeof(status), "Face recognized! id=%d score=%.2f -> UNLOCK",
-                     match.id, match.similarity);
+            snprintf(status, sizeof(status),
+                     "Face recognized! id=%d score=%.2f (%lld ms) -> UNLOCK",
+                     match.id, match.similarity, (long long)inference_ms);
             usb_preview_send_log(status);
             if (!s_event_latched) {
-                ESP_LOGI(TAG, "Face recognized! id=%d score=%.2f", match.id, match.similarity);
+                ESP_LOGI(TAG, "Face recognized! id=%d score=%.2f (%lld ms) -> UNLOCK",
+                         match.id, match.similarity, (long long)inference_ms);
                 face_hook_set_verified(true);
                 s_event_latched = true;
             }
         } else if (!results.empty()) {
-            s_face_lost_polls++;
+            s_face_lost_polls = 0;
             snprintf(status, sizeof(status), "Face detected, not matched (score=%.2f)",
                      results.front().similarity);
             usb_preview_send_log(status);
-            if (s_face_lost_polls >= FACE_LOST_POLLS_TO_REARM) {
-                s_event_latched = false;
-            }
         } else if (detections != nullptr && !detections->empty()) {
-            s_face_lost_polls++;
+            s_face_lost_polls = 0;
             usb_preview_send_log("Face detected, recognition returned no match score");
-            if (s_face_lost_polls >= FACE_LOST_POLLS_TO_REARM) {
-                s_event_latched = false;
-            }
         } else {
-            s_face_lost_polls++;
-            if (s_face_lost_polls >= FACE_LOST_POLLS_TO_REARM) {
-                s_event_latched = false;
+            if (s_event_latched &&
+                (esp_timer_get_time() - s_last_match_us) >= FACE_REARM_COOLDOWN_US) {
+                s_face_lost_polls++;
+                if (s_face_lost_polls >= FACE_LOST_POLLS_TO_REARM) {
+                    s_event_latched = false;
+                }
+            } else {
+                s_face_lost_polls = 0;
             }
         }
 
         xSemaphoreGive(s_face_mutex);
-        vTaskDelay(pdMS_TO_TICKS(FACE_POLL_MS));
+        vTaskDelay(pdMS_TO_TICKS(poll_ms));
     }
 }
 
