@@ -9,6 +9,8 @@
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "driver/gpio.h"
+#include "driver/rmt_tx.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nvs_flash.h"
@@ -17,6 +19,87 @@
 static const char *TAG = "smartlock_main";
 
 static int64_t s_last_face_ble_reject_log_us;
+
+static void turn_off_ws2812_on_gpio(gpio_num_t gpio_num)
+{
+    rmt_channel_handle_t chan = NULL;
+    rmt_encoder_handle_t encoder = NULL;
+    bool channel_enabled = false;
+
+    rmt_tx_channel_config_t channel_config = {
+        .gpio_num = gpio_num,
+        .clk_src = RMT_CLK_SRC_DEFAULT,
+        .resolution_hz = 10000000,
+        .mem_block_symbols = 64,
+        .trans_queue_depth = 1,
+    };
+    esp_err_t err = rmt_new_tx_channel(&channel_config, &chan);
+
+    if (err == ESP_OK) {
+        rmt_bytes_encoder_config_t encoder_config = {
+            .bit0 = {
+                .level0 = 1,
+                .duration0 = 3,
+                .level1 = 0,
+                .duration1 = 9,
+            },
+            .bit1 = {
+                .level0 = 1,
+                .duration0 = 9,
+                .level1 = 0,
+                .duration1 = 3,
+            },
+            .flags.msb_first = 1,
+        };
+        err = rmt_new_bytes_encoder(&encoder_config, &encoder);
+    }
+
+    if (err == ESP_OK) {
+        err = rmt_enable(chan);
+        channel_enabled = (err == ESP_OK);
+    }
+
+    if (err == ESP_OK) {
+        const uint8_t zero[3] = {0, 0, 0};
+        rmt_transmit_config_t transmit_config = {
+            .loop_count = 0,
+        };
+        err = rmt_transmit(chan, encoder, zero, sizeof(zero), &transmit_config);
+        if (err == ESP_OK) {
+            err = rmt_tx_wait_all_done(chan, 100);
+        }
+        vTaskDelay(pdMS_TO_TICKS(1));
+    }
+
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "WS2812 RMT reset failed on GPIO%d: %s", gpio_num, esp_err_to_name(err));
+    }
+
+    if (channel_enabled) {
+        rmt_disable(chan);
+    }
+    if (encoder != NULL) {
+        rmt_del_encoder(encoder);
+    }
+    if (chan != NULL) {
+        rmt_del_channel(chan);
+    }
+
+    gpio_config_t io_config = {
+        .pin_bit_mask = 1ULL << gpio_num,
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    err = gpio_config(&io_config);
+    if (err == ESP_OK) {
+        err = gpio_set_level(gpio_num, 0);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Failed to hold GPIO%d low: %s", gpio_num, esp_err_to_name(err));
+    }
+}
 
 static void smartlock_control_task(void *arg)
 {
@@ -62,6 +145,9 @@ static void smartlock_control_task(void *arg)
 
 void app_main(void)
 {
+    turn_off_ws2812_on_gpio(GPIO_NUM_48);
+    turn_off_ws2812_on_gpio(GPIO_NUM_38);
+
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
