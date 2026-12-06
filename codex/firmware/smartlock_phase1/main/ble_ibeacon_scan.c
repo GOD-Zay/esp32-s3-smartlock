@@ -55,7 +55,10 @@ static const ble_uuid128_t s_pairing_service_uuid =
 static const ble_uuid128_t s_pairing_characteristic_uuid =
     BLE_UUID128_INIT(0x50, 0xea, 0xda, 0x30, 0x88, 0x83, 0xb8, 0x9f,
                      0x60, 0x4f, 0x15, 0xf3, 0x02, 0x00, 0xc9, 0x8e);
+static const ble_uuid16_t s_hid_service_uuid = BLE_UUID16_INIT(0x1812);
+static const ble_uuid16_t s_hid_information_uuid = BLE_UUID16_INIT(0x2A4A);
 static uint8_t s_pairing_characteristic_value = 0x01;
+static const uint8_t s_hid_information_value[] = {0x11, 0x01, 0x00, 0x02};
 
 static int ble_gap_event_cb(struct ble_gap_event *event, void *arg);
 void ble_store_config_init(void);
@@ -394,7 +397,34 @@ static int pairing_gatt_access(uint16_t conn_handle, uint16_t attr_handle,
     return rc == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
 }
 
+static int hid_information_gatt_access(uint16_t conn_handle, uint16_t attr_handle,
+                                       struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    (void)conn_handle;
+    (void)attr_handle;
+    (void)arg;
+
+    if (ctxt->op != BLE_GATT_ACCESS_OP_READ_CHR) {
+        return BLE_ATT_ERR_UNLIKELY;
+    }
+    int rc = os_mbuf_append(ctxt->om, s_hid_information_value,
+                            sizeof(s_hid_information_value));
+    return rc == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+}
+
 static const struct ble_gatt_svc_def s_pairing_services[] = {
+    {
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = &s_hid_service_uuid.u,
+        .characteristics = (struct ble_gatt_chr_def[]) {
+            {
+                .uuid = &s_hid_information_uuid.u,
+                .access_cb = hid_information_gatt_access,
+                .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC,
+            },
+            {0},
+        },
+    },
     {
         .type = BLE_GATT_SVC_TYPE_PRIMARY,
         .uuid = &s_pairing_service_uuid.u,
@@ -724,7 +754,13 @@ esp_err_t ble_ibeacon_start_pairing(uint32_t duration_sec)
     }
 
     struct ble_hs_adv_fields fields = {0};
+    static const ble_uuid16_t hid_uuids[] = {BLE_UUID16_INIT(0x1812)};
     fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
+    fields.uuids16 = (ble_uuid16_t *)hid_uuids;
+    fields.num_uuids16 = 1;
+    fields.uuids16_is_complete = 1;
+    fields.appearance = 0x03C0;
+    fields.appearance_is_present = 1;
     fields.name = (uint8_t *)PAIRING_DEVICE_NAME;
     fields.name_len = (uint8_t)strlen(PAIRING_DEVICE_NAME);
     fields.name_is_complete = 1;
@@ -737,8 +773,8 @@ esp_err_t ble_ibeacon_start_pairing(uint32_t duration_sec)
     struct ble_gap_adv_params adv_params = {
         .conn_mode = BLE_GAP_CONN_MODE_UND,
         .disc_mode = BLE_GAP_DISC_MODE_GEN,
-        .itvl_min = 160,
-        .itvl_max = 240,
+        .itvl_min = 48,
+        .itvl_max = 96,
     };
     int32_t duration_ms = BLE_HS_FOREVER;
     if (duration_sec > 0) {
@@ -761,7 +797,7 @@ esp_err_t ble_ibeacon_start_pairing(uint32_t duration_sec)
 
     ESP_LOGI(TAG, "Pairing advertisement started as \"%s\" for %lu seconds",
              PAIRING_DEVICE_NAME, (unsigned long)duration_sec);
-    usb_preview_send_log("iPhone 配对模式已开启（60秒）：请在系统蓝牙中连接 ESP32-SmartLock");
+    usb_preview_send_log("iPhone 配对模式已开启（120秒）：请在系统蓝牙中连接 ESP32-SmartLock");
     return ESP_OK;
 }
 

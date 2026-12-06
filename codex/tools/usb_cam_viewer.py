@@ -188,7 +188,7 @@ main{padding:10px 9px 20px;gap:10px}.side{grid-template-columns:1fr;gap:10px}
           <strong class="warn" id="bleVerify">未达阈值</strong></div>
       </div>
       <div class="ble-actions">
-        <button class="primary" data-endpoint="/api/ble_pair">配对手机 (60秒)</button>
+        <button class="primary" data-endpoint="/api/ble_pair">配对手机 (120秒)</button>
         <button class="danger" data-endpoint="/api/ble_clear">清空绑定</button>
         <div class="threshold-grid">
           <button class="threshold" data-threshold="-50">极近贴门 (-50 dBm)</button>
@@ -745,10 +745,11 @@ class SerialBridge:
             self._streaming = bool(result["streaming"])
         if "rf" in result and result.get("ok"):
             self._rf_enabled = bool(result["rf"])
-        self.add_log(
-            "Command result: "
-            + json.dumps(result, ensure_ascii=False, separators=(",", ":"))
-        )
+        if result.get("message") != "BLE status":
+            self.add_log(
+                "Command result: "
+                + json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+            )
         with self._result_lock:
             self._last_result = result
         self._result_event.set()

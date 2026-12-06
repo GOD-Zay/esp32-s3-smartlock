@@ -264,10 +264,10 @@ static void handle_command(const char *command)
         bool ok = wifi_ok && ble_err == ESP_OK;
         emit_state_result(ok, "rf", true, ok ? "Wi-Fi and BLE enabled" : "Failed to enable RF");
     } else if (strcmp(command, "BLE_PAIR") == 0) {
-        esp_err_t err = ble_ibeacon_start_pairing(60);
+        esp_err_t err = ble_ibeacon_start_pairing(120);
         emit_ble_status_result(err == ESP_OK,
                                err == ESP_OK ?
-                               "Pairing mode enabled for 60 seconds" :
+                               "Pairing mode enabled for 120 seconds" :
                                "Failed to start BLE pairing");
     } else if (strcmp(command, "BLE_CLEAR") == 0) {
         esp_err_t err = ble_ibeacon_clear_bonds();
