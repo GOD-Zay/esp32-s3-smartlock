@@ -46,6 +46,8 @@ static int64_t s_last_seen_us;
 static int64_t s_last_owner_log_us;
 static uint8_t s_irks[IRK_MAX_SLOTS][IRK_LEN];
 static uint8_t s_bonded_count;
+static ble_addr_t s_peer_id_addrs[IRK_MAX_SLOTS];
+static uint8_t s_peer_id_count;
 static SemaphoreHandle_t s_bond_lock;
 static bool s_initialized;
 
@@ -104,6 +106,36 @@ static bool is_resolvable_private_address(const ble_addr_t *addr)
            (addr->val[5] & 0xc0) == 0x40;
 }
 
+static bool peer_identity_matches_address(const uint8_t addr[6])
+{
+    bool matches = false;
+
+    portENTER_CRITICAL(&s_ble_lock);
+    for (uint8_t i = 0; i < s_peer_id_count; i++) {
+        if (memcmp(s_peer_id_addrs[i].val, addr, 6) == 0) {
+            matches = true;
+            break;
+        }
+    }
+    portEXIT_CRITICAL(&s_ble_lock);
+    return matches;
+}
+
+static void remember_peer_identity_address(const ble_addr_t *addr)
+{
+    portENTER_CRITICAL(&s_ble_lock);
+    for (uint8_t i = 0; i < s_peer_id_count; i++) {
+        if (memcmp(s_peer_id_addrs[i].val, addr->val, 6) == 0) {
+            portEXIT_CRITICAL(&s_ble_lock);
+            return;
+        }
+    }
+    if (s_peer_id_count < IRK_MAX_SLOTS) {
+        s_peer_id_addrs[s_peer_id_count++] = *addr;
+    }
+    portEXIT_CRITICAL(&s_ble_lock);
+}
+
 static bool irk_matches_with_key(const uint8_t key[IRK_LEN], const uint8_t addr[6])
 {
     static const uint8_t plaintext_prefix[16] = {0};
@@ -152,6 +184,27 @@ static bool irk_matches_address(const uint8_t addr[6])
         }
     }
     return false;
+}
+
+static void load_bonded_peer_identity_addresses(void)
+{
+    ble_addr_t peer_addrs[IRK_MAX_SLOTS] = {0};
+    int num_peers = 0;
+    int rc = ble_store_util_bonded_peers(peer_addrs, &num_peers, IRK_MAX_SLOTS);
+    if (rc != 0) {
+        ESP_LOGW(TAG, "Bonded peer address load failed: rc=%d", rc);
+        return;
+    }
+
+    uint8_t count = (uint8_t)(num_peers > IRK_MAX_SLOTS ?
+                              IRK_MAX_SLOTS : num_peers);
+    portENTER_CRITICAL(&s_ble_lock);
+    memset(s_peer_id_addrs, 0, sizeof(s_peer_id_addrs));
+    memcpy(s_peer_id_addrs, peer_addrs, count * sizeof(peer_addrs[0]));
+    s_peer_id_count = count;
+    portEXIT_CRITICAL(&s_ble_lock);
+
+    ESP_LOGI(TAG, "Loaded %u bonded peer identity address(es)", (unsigned)count);
 }
 
 static esp_err_t load_irks_from_nvs(void)
@@ -373,8 +426,9 @@ static void process_discovery(const struct ble_gap_event *event)
     }
 
     int64_t now_us = esp_timer_get_time();
-    if (is_resolvable_private_address(&event->disc.addr) &&
-        irk_matches_address(event->disc.addr.val)) {
+    if (peer_identity_matches_address(event->disc.addr.val) ||
+        (is_resolvable_private_address(&event->disc.addr) &&
+         irk_matches_address(event->disc.addr.val))) {
         update_owner_proximity(event->disc.rssi, now_us);
         return;
     }
@@ -448,6 +502,7 @@ static void handle_encryption_change(uint16_t conn_handle)
         ESP_LOGW(TAG, "Encrypted connection lookup failed: rc=%d", rc);
         return;
     }
+    remember_peer_identity_address(&desc.peer_id_addr);
 
     struct ble_store_key_sec key_sec = {
         .peer_addr = desc.peer_id_addr,
@@ -467,6 +522,10 @@ static void handle_encryption_change(uint16_t conn_handle)
     esp_err_t err = save_peer_irk(value_sec.irk);
     if (err == ESP_OK) {
         usb_preview_send_log("iPhone 配对成功！IRK 已永久保存");
+        rc = ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+        if (rc != 0) {
+            ESP_LOGW(TAG, "Pairing connection terminate failed: rc=%d", rc);
+        }
         ESP_LOGI(TAG, "Stored iPhone IRK, bonded_count=%d", ble_ibeacon_get_bonded_count());
     } else {
         ESP_LOGE(TAG, "Failed to persist iPhone IRK: %s", esp_err_to_name(err));
@@ -474,6 +533,17 @@ static void handle_encryption_change(uint16_t conn_handle)
 }
 
 static esp_err_t start_ble_scan(void);
+
+static void restart_scan_if_needed(void)
+{
+    bool enabled;
+    portENTER_CRITICAL(&s_ble_lock);
+    enabled = s_scan_enabled;
+    portEXIT_CRITICAL(&s_ble_lock);
+    if (enabled && !ble_gap_disc_active()) {
+        (void)start_ble_scan();
+    }
+}
 
 static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
 {
@@ -499,6 +569,22 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
                 if (rc != 0 && rc != BLE_HS_EALREADY) {
                     ESP_LOGW(TAG, "Security initiation failed: rc=%d", rc);
                 }
+            } else {
+                struct ble_gap_conn_desc desc;
+                int rc = ble_gap_conn_find(event->connect.conn_handle, &desc);
+                if (rc == 0 &&
+                    peer_identity_matches_address(desc.peer_id_addr.val)) {
+                    int8_t rssi;
+                    rc = ble_gap_conn_rssi(event->connect.conn_handle, &rssi);
+                    if (rc == 0) {
+                        update_owner_proximity(rssi, esp_timer_get_time());
+                    }
+                    rc = ble_gap_terminate(event->connect.conn_handle,
+                                           BLE_ERR_REM_USER_CONN_TERM);
+                    if (rc != 0) {
+                        ESP_LOGW(TAG, "Reconnect terminate failed: rc=%d", rc);
+                    }
+                }
             }
         } else {
             portENTER_CRITICAL(&s_ble_lock);
@@ -514,12 +600,14 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
         if (ble_gap_adv_active()) {
             (void)ble_gap_adv_stop();
         }
+        restart_scan_if_needed();
         return 0;
 
     case BLE_GAP_EVENT_ADV_COMPLETE:
         portENTER_CRITICAL(&s_ble_lock);
         s_pairing = false;
         portEXIT_CRITICAL(&s_ble_lock);
+        restart_scan_if_needed();
         return 0;
 
     case BLE_GAP_EVENT_ENC_CHANGE:
@@ -588,6 +676,8 @@ static void ble_on_reset(int reason)
 
 static void ble_on_sync(void)
 {
+    load_bonded_peer_identity_addresses();
+
     int rc = ble_hs_id_infer_auto(0, &s_own_addr_type);
     if (rc != 0) {
         ESP_LOGE(TAG, "ble_hs_id_infer_auto failed: rc=%d", rc);
@@ -829,6 +919,8 @@ esp_err_t ble_ibeacon_clear_bonds(void)
         portENTER_CRITICAL(&s_ble_lock);
         memset(s_irks, 0, sizeof(s_irks));
         s_bonded_count = 0;
+        memset(s_peer_id_addrs, 0, sizeof(s_peer_id_addrs));
+        s_peer_id_count = 0;
         s_last_rssi = -127;
         portEXIT_CRITICAL(&s_ble_lock);
     }
