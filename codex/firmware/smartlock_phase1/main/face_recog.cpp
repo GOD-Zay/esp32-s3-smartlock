@@ -30,7 +30,8 @@ static constexpr int FACE_TASK_PRIORITY = 3;
 static constexpr int FACE_TURBO_POLL_MS = 120;
 static constexpr int FACE_IDLE_POLL_MS = 800;
 static constexpr size_t FACE_IMAGE_BYTES = 320 * 240 * 3;
-static constexpr float FACE_MATCH_THRESHOLD = 0.5f;
+static constexpr float FACE_MATCH_THRESHOLD = 0.45f;
+static constexpr int FACE_STREAM_POLL_MS = 500;
 static constexpr int FACE_LOST_POLLS_TO_REARM = 2;
 static constexpr int64_t FACE_REARM_COOLDOWN_US = 3500 * 1000LL;
 
@@ -44,6 +45,9 @@ static int64_t s_last_match_us;
 static uint8_t *s_rgb888_buf;
 static HumanFaceDetect *s_detector;
 static HumanFaceRecognizer *s_recognizer;
+static volatile int s_last_faces;
+static volatile int s_last_score_x100 = -1;
+static volatile int64_t s_last_poll_us;
 
 static int face_poll_interval_ms(void)
 {
@@ -88,12 +92,8 @@ static void face_recog_task(void *arg)
     ESP_LOGI(TAG, "Face recognition task started on core %d", FACE_TASK_CORE);
 
     while (true) {
-        if (web_preview_has_client()) {
-            vTaskDelay(pdMS_TO_TICKS(500));
-            continue;
-        }
-
-        const int poll_ms = face_poll_interval_ms();
+        const int poll_ms = web_preview_has_client() ? FACE_STREAM_POLL_MS
+                                                     : face_poll_interval_ms();
         if (face_recog_enrolled_count() <= 0) {
             vTaskDelay(pdMS_TO_TICKS(poll_ms));
             continue;
@@ -113,6 +113,14 @@ static void face_recog_task(void *arg)
             results = s_recognizer->recognize(image, *detections);
         }
         int64_t inference_ms = (esp_timer_get_time() - inference_start_us) / 1000;
+        s_last_faces = (detections != nullptr) ? (int)detections->size() : 0;
+        s_last_score_x100 = results.empty() ? -1 : (int)(results.front().similarity * 100.0f);
+        s_last_poll_us = esp_timer_get_time();
+        if (!results.empty()) {
+            ESP_LOGI(TAG, "Recognize: faces=%d best_id=%d score=%.2f thr=%.2f (%lld ms)",
+                     s_last_faces, results.front().id, results.front().similarity,
+                     FACE_MATCH_THRESHOLD, (long long)inference_ms);
+        }
 
         char status[160];
         if (!results.empty() && results.front().similarity > FACE_MATCH_THRESHOLD) {
@@ -278,6 +286,25 @@ extern "C" esp_err_t face_recog_clear_all(void)
 
     xSemaphoreGive(s_face_mutex);
     return err;
+}
+
+extern "C" void face_recog_get_last(int *faces, int *score_x100, int *age_ms)
+{
+    int64_t last = s_last_poll_us;
+    if (faces != NULL) {
+        *faces = s_last_faces;
+    }
+    if (score_x100 != NULL) {
+        *score_x100 = s_last_score_x100;
+    }
+    if (age_ms != NULL) {
+        *age_ms = last == 0 ? -1 : (int)((esp_timer_get_time() - last) / 1000);
+    }
+}
+
+extern "C" int face_recog_threshold_x100(void)
+{
+    return (int)(FACE_MATCH_THRESHOLD * 100.0f + 0.5f);
 }
 
 extern "C" int face_recog_enrolled_count(void)

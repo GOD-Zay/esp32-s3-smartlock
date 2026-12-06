@@ -198,7 +198,7 @@ static const char INDEX_HTML[] =
     "<section class=\"toolbar\" aria-label=\"摄像头画面预设\">"
     "<button class=\"active\" data-preset=\"0\">抗横纹 默认</button>"
     "<button data-preset=\"1\">极慢抗干扰</button>"
-    "<button data-preset=\"2\">提亮 4X</button>"
+    "<button data-preset=\"2\">夜间提亮 16X</button>"
     "<button data-preset=\"3\">较快帧率</button></section>"
     "<section class=\"toolbar\" style=\"grid-template-columns:1fr;margin-top:0\">"
     "<button id=\"camFlip\">画面翻转 180°：读取中</button></section>"
@@ -207,6 +207,8 @@ static const char INDEX_HTML[] =
     "<div class=\"metric\"><span>人脸验证</span><strong id=\"face\">--</strong></div>"
     "<div class=\"metric\"><span>已录入人脸</span><strong id=\"enrolled\">--</strong></div>"
     "</section>"
+    "<div class=\"panel\" style=\"margin-top:9px;padding:10px 13px;font-size:13px\">"
+    "识别诊断：<b id=\"faceDiag\">--</b></div>"
     "<div class=\"grid\">"
     "<section class=\"panel\"><h2>门锁操作</h2><div class=\"actions\">"
     "<button class=\"primary\" id=\"capture\">刷新抓拍</button>"
@@ -276,6 +278,12 @@ static const char INDEX_HTML[] =
     "async function refreshStatus(){try{const {response,data}=await requestJson('/status');"
     "if(!response.ok)throw new Error('status');setState('ble',data.ble_ok,'已匹配','未匹配');"
     "setState('face',data.face_ok,'已通过','未通过');$('enrolled').textContent=String(data.enrolled);"
+    "if(typeof data.face_faces==='number'){let t;if(data.face_age<0)t='尚未识别';"
+    "else if(data.face_faces===0)t='未检测到人脸（太暗/太远/角度偏）';"
+    "else if(data.face_score<0)t='检测到人脸，无相似度';"
+    "else t='检测到人脸，相似度 '+(data.face_score/100).toFixed(2)+"
+    "' / 阈值 '+(data.face_thr/100).toFixed(2)+(data.face_score>=data.face_thr?' ✔ 匹配':' ✘ 不匹配');"
+    "if(data.face_age>=0)t+='（'+Math.round(data.face_age/1000)+'秒前）';$('faceDiag').textContent=t}"
     "$('mode').textContent='模式 '+(data.mode||'--');"
     "const angle=Number(data.servo_angle);$('servoAngle').textContent=String(angle);"
     "if($('servoRange')&&document.activeElement!==$('servoRange'))$('servoRange').value=String(angle);"
@@ -888,11 +896,14 @@ static esp_err_t status_handler(httpd_req_t *req)
     mode = "phase1_test";
 #endif
 
-    char json[288];
+    char json[384];
+    int face_faces = 0, face_score = -1, face_age = -1;
+    face_recog_get_last(&face_faces, &face_score, &face_age);
     snprintf(json, sizeof(json),
              "{\"ble_ok\":%s,\"face_ok\":%s,\"enrolled\":%d,\"mode\":\"%s\","
              "\"servo_angle\":%d,\"ble_bonded\":%d,\"ble_pairing\":%s,\"ble_rssi_thr\":%d,"
-             "\"cam_flip180\":%s}",
+             "\"cam_flip180\":%s,\"face_faces\":%d,\"face_score\":%d,\"face_age\":%d,"
+             "\"face_thr\":%d}",
              ble_ok ? "true" : "false",
              face_ok ? "true" : "false",
              face_recog_enrolled_count(),
@@ -901,7 +912,8 @@ static esp_err_t status_handler(httpd_req_t *req)
              ble_ibeacon_get_bonded_count(),
              ble_ibeacon_is_pairing() ? "true" : "false",
              (int)ble_ibeacon_get_rssi_threshold(),
-             camera_ctrl_get_flip180() ? "true" : "false");
+             camera_ctrl_get_flip180() ? "true" : "false",
+             face_faces, face_score, face_age, face_recog_threshold_x100());
     return send_json(req, json, HTTPD_200);
 }
 

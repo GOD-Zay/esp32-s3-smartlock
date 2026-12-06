@@ -283,8 +283,8 @@ esp_err_t camera_ctrl_apply_preset(int preset)
         break;
     case 2:
         clkrc = 0x07;
-        gainceiling = GAINCEILING_4X;
-        ae_level = 1;
+        gainceiling = GAINCEILING_16X;
+        ae_level = 2;
         break;
     case 3:
         clkrc = 0x03;

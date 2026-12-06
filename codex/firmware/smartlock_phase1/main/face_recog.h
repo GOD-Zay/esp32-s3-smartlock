@@ -30,6 +30,20 @@ esp_err_t face_recog_clear_all(void);
  */
 int face_recog_enrolled_count(void);
 
+/**
+ * @brief Return last recognition poll diagnostics.
+ *
+ * @param[out] faces Number of faces detected in the last poll
+ * @param[out] score_x100 Best similarity * 100 (-1 if no score)
+ * @param[out] age_ms Milliseconds since the last poll (-1 if never)
+ */
+void face_recog_get_last(int *faces, int *score_x100, int *age_ms);
+
+/**
+ * @brief Return match threshold * 100.
+ */
+int face_recog_threshold_x100(void);
+
 #ifdef __cplusplus
 }
 #endif
