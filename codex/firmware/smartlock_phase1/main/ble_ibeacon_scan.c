@@ -828,15 +828,13 @@ esp_err_t ble_ibeacon_set_enabled(bool enabled)
 esp_err_t ble_ibeacon_start_pairing(uint32_t duration_sec)
 {
     bool synced;
-    bool enabled;
     bool already_pairing;
     portENTER_CRITICAL(&s_ble_lock);
     synced = s_host_synced;
-    enabled = s_scan_enabled;
     already_pairing = s_pairing;
     portEXIT_CRITICAL(&s_ble_lock);
 
-    if (!synced || !enabled) {
+    if (!synced) {
         return ESP_ERR_INVALID_STATE;
     }
     if (already_pairing && ble_gap_adv_active()) {

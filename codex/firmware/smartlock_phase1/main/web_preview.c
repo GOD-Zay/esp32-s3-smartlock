@@ -220,6 +220,18 @@ static const char INDEX_HTML[] =
     "<button data-servo-angle=\"260\">260&deg;</button>"
     "<button id=\"servoTest\">测试舵机</button>"
     "</div></section></div>"
+    "<section class=\"panel security\"><h2>蓝牙近场配对（手机免插电脑）</h2>"
+    "<div class=\"servo-value\"><span>已绑定手机 <strong id=\"bleBonded\">--</strong> 台 · "
+    "状态：<b id=\"blePairState\">未开启</b></span>"
+    "<strong><span id=\"bleRssiThr\">--</span> dBm</strong></div>"
+    "<div class=\"actions\" style=\"margin-bottom:10px\">"
+    "<button class=\"primary\" id=\"blePair\">开启蓝牙配对 (120秒)</button>"
+    "<button class=\"danger\" id=\"bleClear\">清空已绑设备</button></div>"
+    "<div class=\"servo-actions\">"
+    "<button data-ble-rssi=\"-45\">-45 极近</button>"
+    "<button data-ble-rssi=\"-50\">-50 贴门</button>"
+    "<button data-ble-rssi=\"-55\">-55 适中</button>"
+    "<button data-ble-rssi=\"-60\">-60 较远</button></div></section>"
     "<section class=\"panel security\"><h2>后台安全设置</h2>"
     "<form class=\"security-form\" id=\"passwordForm\">"
     "<div class=\"field\"><label for=\"oldPass\">原密码</label>"
@@ -255,7 +267,12 @@ static const char INDEX_HTML[] =
     "$('mode').textContent='模式 '+(data.mode||'--');"
     "const angle=Number(data.servo_angle);$('servoAngle').textContent=String(angle);"
     "document.querySelectorAll('[data-servo-angle]').forEach(item=>item.classList.toggle("
-    "'active',Number(item.dataset.servoAngle)===angle))}catch(_){"
+    "'active',Number(item.dataset.servoAngle)===angle));"
+    "if(typeof data.ble_bonded==='number')$('bleBonded').textContent=String(data.ble_bonded);"
+    "$('blePairState').textContent=data.ble_pairing?'配对广播中（去手机设置-蓝牙连接）':'未开启';"
+    "const rssi=Number(data.ble_rssi_thr);if(!Number.isNaN(rssi)){$('bleRssiThr').textContent=String(rssi);"
+    "document.querySelectorAll('[data-ble-rssi]').forEach(item=>item.classList.toggle("
+    "'active',Number(item.dataset.bleRssi)===rssi))}}catch(_){"
     "setState('ble',false,'已匹配','离线');setState('face',false,'已通过','离线')}}"
     "function nextFrame(){if(previewPaused)return;const request=++frameRequest,image=$('live');"
     "image.onload=()=>{if(request!==frameRequest)return;$('cameraState').textContent='实时'};"
@@ -310,6 +327,21 @@ static const char INDEX_HTML[] =
     "button.addEventListener('click',()=>applyTune(button)));"
     "document.querySelectorAll('[data-servo-angle]').forEach(button=>"
     "button.addEventListener('click',()=>setServoAngle(button)));"
+    "async function setBleRssi(button){const buttons=document.querySelectorAll('[data-ble-rssi]');"
+    "buttons.forEach(item=>item.disabled=true);try{const {response,data}=await requestJson("
+    "'/api/ble_rssi?r='+button.dataset.bleRssi,{method:'POST'});"
+    "if(!response.ok||data.ok===false)throw new Error(data.message||'阈值设置失败');"
+    "$('bleRssiThr').textContent=String(data.rssi_thr);"
+    "buttons.forEach(item=>item.classList.toggle('active',item===button));"
+    "toast('蓝牙近场阈值已设为 '+data.rssi_thr+' dBm')}catch(error){"
+    "toast(error.message||'阈值设置失败',true)}"
+    "finally{buttons.forEach(item=>item.disabled=false)}}"
+    "$('blePair').addEventListener('click',()=>postAction('/api/ble_pair',"
+    "'配对广播已开启，请到手机设置→蓝牙连接 ESP32-SmartLock'));"
+    "$('bleClear').addEventListener('click',()=>{if(confirm('确定清空所有已绑定手机吗？'))"
+    "postAction('/api/ble_clear','已清空所有绑定手机')});"
+    "document.querySelectorAll('[data-ble-rssi]').forEach(button=>"
+    "button.addEventListener('click',()=>setBleRssi(button)));"
     "$('servoTest').addEventListener('click',testServo);"
     "$('closeSnapshot').addEventListener('click',()=>{$('snapshotPanel').hidden=true});"
     "$('passwordForm').addEventListener('submit',async event=>{event.preventDefault();"
@@ -823,15 +855,18 @@ static esp_err_t status_handler(httpd_req_t *req)
     mode = "phase1_test";
 #endif
 
-    char json[192];
+    char json[256];
     snprintf(json, sizeof(json),
              "{\"ble_ok\":%s,\"face_ok\":%s,\"enrolled\":%d,\"mode\":\"%s\","
-             "\"servo_angle\":%d}",
+             "\"servo_angle\":%d,\"ble_bonded\":%d,\"ble_pairing\":%s,\"ble_rssi_thr\":%d}",
              ble_ok ? "true" : "false",
              face_ok ? "true" : "false",
              face_recog_enrolled_count(),
              mode,
-             servo_ctrl_get_press_angle());
+             servo_ctrl_get_press_angle(),
+             ble_ibeacon_get_bonded_count(),
+             ble_ibeacon_is_pairing() ? "true" : "false",
+             (int)ble_ibeacon_get_rssi_threshold());
     return send_json(req, json, HTTPD_200);
 }
 
@@ -966,6 +1001,76 @@ static esp_err_t servo_test_handler(httpd_req_t *req)
     return send_json(req, "{\"ok\":true}", HTTPD_200);
 }
 
+static esp_err_t ble_pair_handler(httpd_req_t *req)
+{
+    if (!request_is_authenticated(req)) {
+        return send_unauthorized(req);
+    }
+
+    esp_err_t err = ble_ibeacon_start_pairing(120);
+    if (err != ESP_OK) {
+        return send_json(req,
+                         "{\"ok\":false,\"message\":\"开启蓝牙配对广播失败\"}",
+                         HTTPD_500);
+    }
+    return send_json(req,
+                     "{\"ok\":true,\"message\":\"已开启120秒蓝牙配对广播，请去手机设置→蓝牙连接 ESP32-SmartLock\"}",
+                     HTTPD_200);
+}
+
+static esp_err_t ble_clear_handler(httpd_req_t *req)
+{
+    if (!request_is_authenticated(req)) {
+        return send_unauthorized(req);
+    }
+
+    esp_err_t err = ble_ibeacon_clear_bonds();
+    if (err != ESP_OK) {
+        return send_json(req,
+                         "{\"ok\":false,\"message\":\"清空蓝牙绑定失败\"}",
+                         HTTPD_500);
+    }
+    return send_json(req,
+                     "{\"ok\":true,\"message\":\"已清空所有蓝牙绑定设备\"}",
+                     HTTPD_200);
+}
+
+static esp_err_t ble_rssi_handler(httpd_req_t *req)
+{
+    if (!request_is_authenticated(req)) {
+        return send_unauthorized(req);
+    }
+
+    char query[32];
+    char rssi_value[12];
+    esp_err_t err = httpd_req_get_url_query_str(req, query, sizeof(query));
+    if (err != ESP_OK ||
+        httpd_query_key_value(query, "r", rssi_value, sizeof(rssi_value)) != ESP_OK) {
+        return send_json(req,
+                         "{\"ok\":false,\"message\":\"阈值必须为-85到-35\"}",
+                         HTTPD_400);
+    }
+
+    char *end = NULL;
+    long rssi = strtol(rssi_value, &end, 10);
+    if (end == rssi_value || end == NULL || *end != '\0' || rssi < -85 || rssi > -35) {
+        return send_json(req,
+                         "{\"ok\":false,\"message\":\"阈值必须为-85到-35\"}",
+                         HTTPD_400);
+    }
+
+    err = ble_ibeacon_set_rssi_threshold((int8_t)rssi);
+    if (err != ESP_OK) {
+        return send_json(req,
+                         "{\"ok\":false,\"message\":\"保存蓝牙阈值失败\"}",
+                         HTTPD_500);
+    }
+
+    char json[64];
+    snprintf(json, sizeof(json), "{\"ok\":true,\"rssi_thr\":%ld}", rssi);
+    return send_json(req, json, HTTPD_200);
+}
+
 static void wifi_event_handler(void *arg, esp_event_base_t event_base,
                                int32_t event_id, void *event_data)
 {
@@ -1095,11 +1200,26 @@ static esp_err_t start_http_server(void)
         .method = HTTP_POST,
         .handler = servo_test_handler,
     };
+    static const httpd_uri_t ble_pair_uri = {
+        .uri = "/api/ble_pair",
+        .method = HTTP_POST,
+        .handler = ble_pair_handler,
+    };
+    static const httpd_uri_t ble_clear_uri = {
+        .uri = "/api/ble_clear",
+        .method = HTTP_POST,
+        .handler = ble_clear_handler,
+    };
+    static const httpd_uri_t ble_rssi_uri = {
+        .uri = "/api/ble_rssi",
+        .method = HTTP_POST,
+        .handler = ble_rssi_handler,
+    };
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = 80;
     config.stack_size = 8192;
-    config.max_uri_handlers = 16;
+    config.max_uri_handlers = 20;
     config.max_open_sockets = 4;
     config.lru_purge_enable = true;
     config.recv_wait_timeout = 5;
@@ -1124,6 +1244,9 @@ static esp_err_t start_http_server(void)
         &cam_tune_uri,
         &servo_angle_uri,
         &servo_test_uri,
+        &ble_pair_uri,
+        &ble_clear_uri,
+        &ble_rssi_uri,
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
         err = register_uri(s_http_server, uris[i]);
