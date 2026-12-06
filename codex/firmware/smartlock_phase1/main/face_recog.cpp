@@ -20,6 +20,7 @@
 #include "human_face_recognition.hpp"
 #include "sdkconfig.h"
 #include "usb_preview.h"
+#include "web_preview.h"
 
 static const char *TAG = "face_recog";
 static const char *DB_PATH = "/spiffs/face.db";
@@ -87,6 +88,11 @@ static void face_recog_task(void *arg)
     ESP_LOGI(TAG, "Face recognition task started on core %d", FACE_TASK_CORE);
 
     while (true) {
+        if (web_preview_has_client()) {
+            vTaskDelay(pdMS_TO_TICKS(500));
+            continue;
+        }
+
         const int poll_ms = face_poll_interval_ms();
         if (face_recog_enrolled_count() <= 0) {
             vTaskDelay(pdMS_TO_TICKS(poll_ms));

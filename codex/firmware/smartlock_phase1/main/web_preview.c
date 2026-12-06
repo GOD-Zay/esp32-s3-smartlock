@@ -34,6 +34,8 @@ static const char *TAG = "web_preview";
 
 static httpd_handle_t s_http_server;
 static bool s_started;
+static int s_ap_client_count;
+static portMUX_TYPE s_ap_client_lock = portMUX_INITIALIZER_UNLOCKED;
 
 static const char LOGIN_HTML[] =
     "<!doctype html>"
@@ -252,7 +254,7 @@ static const char INDEX_HTML[] =
     "setState('ble',false,'已匹配','离线');setState('face',false,'已通过','离线')}}"
     "function nextFrame(){if(previewPaused)return;const request=++frameRequest,image=$('live');"
     "image.onload=()=>{if(request!==frameRequest)return;$('cameraState').textContent='实时';"
-    "frameTimer=setTimeout(nextFrame,80)};image.onerror=()=>{if(request!==frameRequest)return;"
+    "frameTimer=setTimeout(nextFrame,150)};image.onerror=()=>{if(request!==frameRequest)return;"
     "$('cameraState').textContent='重连中';frameTimer=setTimeout(nextFrame,1200)};"
     "image.src='/capture?t='+Date.now()}"
     "function pausePreview(paused){previewPaused=paused;clearTimeout(frameTimer);"
@@ -909,12 +911,32 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
     } else if (event_id == WIFI_EVENT_AP_STACONNECTED) {
         const wifi_event_ap_staconnected_t *event =
             (const wifi_event_ap_staconnected_t *)event_data;
+        portENTER_CRITICAL(&s_ap_client_lock);
+        s_ap_client_count++;
+        portEXIT_CRITICAL(&s_ap_client_lock);
         ESP_LOGI(TAG, "Station connected: " MACSTR, MAC2STR(event->mac));
     } else if (event_id == WIFI_EVENT_AP_STADISCONNECTED) {
         const wifi_event_ap_stadisconnected_t *event =
             (const wifi_event_ap_stadisconnected_t *)event_data;
+        portENTER_CRITICAL(&s_ap_client_lock);
+        if (s_ap_client_count > 0) {
+            s_ap_client_count--;
+        }
+        portEXIT_CRITICAL(&s_ap_client_lock);
         ESP_LOGI(TAG, "Station disconnected: " MACSTR, MAC2STR(event->mac));
+    } else if (event_id == WIFI_EVENT_AP_STOP) {
+        portENTER_CRITICAL(&s_ap_client_lock);
+        s_ap_client_count = 0;
+        portEXIT_CRITICAL(&s_ap_client_lock);
     }
+}
+
+bool web_preview_has_client(void)
+{
+    portENTER_CRITICAL(&s_ap_client_lock);
+    bool has_client = s_ap_client_count > 0;
+    portEXIT_CRITICAL(&s_ap_client_lock);
+    return has_client;
 }
 
 static esp_err_t register_uri(httpd_handle_t server, const httpd_uri_t *uri)
@@ -1000,6 +1022,8 @@ static esp_err_t start_http_server(void)
     config.max_uri_handlers = 16;
     config.max_open_sockets = 7;
     config.lru_purge_enable = true;
+    config.recv_wait_timeout = 10;
+    config.send_wait_timeout = 10;
 
     esp_err_t err = httpd_start(&s_http_server, &config);
     if (err != ESP_OK) {
@@ -1104,6 +1128,7 @@ esp_err_t web_preview_start(void)
     if (err != ESP_OK) {
         return err;
     }
+    esp_wifi_set_ps(WIFI_PS_NONE);
     esp_wifi_set_max_tx_power(68);
 
     err = start_http_server();
