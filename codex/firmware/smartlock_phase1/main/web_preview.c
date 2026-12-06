@@ -912,8 +912,13 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         const wifi_event_ap_staconnected_t *event =
             (const wifi_event_ap_staconnected_t *)event_data;
         portENTER_CRITICAL(&s_ap_client_lock);
+        bool first_client = (s_ap_client_count == 0);
         s_ap_client_count++;
         portEXIT_CRITICAL(&s_ap_client_lock);
+        if (first_client) {
+            /* Give 100% 2.4GHz RF bandwidth to SoftAP admin UI while connected */
+            ble_ibeacon_set_enabled(false);
+        }
         ESP_LOGI(TAG, "Station connected: " MACSTR, MAC2STR(event->mac));
     } else if (event_id == WIFI_EVENT_AP_STADISCONNECTED) {
         const wifi_event_ap_stadisconnected_t *event =
@@ -922,12 +927,20 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         if (s_ap_client_count > 0) {
             s_ap_client_count--;
         }
+        bool no_clients = (s_ap_client_count == 0);
         portEXIT_CRITICAL(&s_ap_client_lock);
+        if (no_clients) {
+            ble_ibeacon_set_enabled(true);
+        }
         ESP_LOGI(TAG, "Station disconnected: " MACSTR, MAC2STR(event->mac));
     } else if (event_id == WIFI_EVENT_AP_STOP) {
         portENTER_CRITICAL(&s_ap_client_lock);
+        bool had_clients = (s_ap_client_count > 0);
         s_ap_client_count = 0;
         portEXIT_CRITICAL(&s_ap_client_lock);
+        if (had_clients) {
+            ble_ibeacon_set_enabled(true);
+        }
     }
 }
 
@@ -1128,7 +1141,6 @@ esp_err_t web_preview_start(void)
     if (err != ESP_OK) {
         return err;
     }
-    esp_wifi_set_ps(WIFI_PS_NONE);
     esp_wifi_set_max_tx_power(68);
 
     err = start_http_server();
