@@ -18,6 +18,7 @@
 #include "freertos/task.h"
 #include "sdkconfig.h"
 #include "servo_ctrl.h"
+#include "web_auth.h"
 
 static const char *TAG = "usb_preview";
 
@@ -207,6 +208,17 @@ static void emit_servo_status_result(bool ok, const char *message)
     emit_result(json);
 }
 
+static void emit_web_password_result(bool ok, const char *message)
+{
+    char escaped[128];
+    char json[256];
+    json_escape(message, escaped, sizeof(escaped));
+    snprintf(json, sizeof(json),
+             "{\"ok\":%s,\"message\":\"%s\"}",
+             ok ? "true" : "false", escaped);
+    emit_result(json);
+}
+
 static esp_err_t write_preview_frame(const uint8_t *data, size_t len)
 {
     if (!take_tx_mutex()) {
@@ -321,6 +333,16 @@ static void handle_command(const char *command)
         emit_servo_status_result(true, "Servo status");
     } else if (strcmp(command, "BLE_STATUS") == 0) {
         emit_ble_status_result(true, "BLE status");
+    } else if (strcmp(command, "WEB_PWD_RESET") == 0) {
+        esp_err_t err = web_auth_reset_password_default();
+        emit_web_password_result(
+            err == ESP_OK,
+            err == ESP_OK ? "后台密码已重置为默认密码" : "后台密码重置失败");
+    } else if (strncmp(command, "WEB_PWD_SET ", 12) == 0) {
+        esp_err_t err = web_auth_force_set_password(command + 12);
+        emit_web_password_result(
+            err == ESP_OK,
+            err == ESP_OK ? "后台密码已更新" : "后台密码更新失败，长度必须为6到63位");
     } else {
         emit_state_result(false, "command", false, "Unknown command");
     }

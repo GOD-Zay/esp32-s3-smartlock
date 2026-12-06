@@ -7,6 +7,7 @@ idf_component_register(
         "face_recog.cpp"
         "camera_ctrl.c"
         "web_preview.c"
+        "web_auth.c"
         "usb_preview.c"
     INCLUDE_DIRS "."
     PRIV_INCLUDE_DIRS

@@ -219,6 +219,13 @@ main{padding:10px 9px 20px;gap:10px}.side{grid-template-columns:1fr;gap:10px}
         </div>
       </div>
     </section>
+    <section class="panel">
+      <div class="panel-head"><span class="panel-title">设备恢复</span>
+        <span class="badge">USB only</span></div>
+      <div class="controls">
+        <button class="danger" data-endpoint="/api/web_pwd_reset">重置后台密码</button>
+      </div>
+    </section>
     <section class="panel log-panel">
       <div class="panel-head"><span class="panel-title">ESP_LOG console</span>
         <span class="badge" id="logPort">COM5 logs</span></div>
@@ -887,6 +894,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
             "/api/ble_pair": ("BLE_PAIR", 5.0),
             "/api/ble_clear": ("BLE_CLEAR", 5.0),
             "/api/servo_test": ("SERVO_TEST", 5.0),
+            "/api/web_pwd_reset": ("WEB_PWD_RESET", 5.0),
         }
         if path == "/api/ble_rssi":
             value = parse_qs(urlparse(self.path).query).get("v", [""])[0]

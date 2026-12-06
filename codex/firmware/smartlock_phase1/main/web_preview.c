@@ -1,5 +1,6 @@
 #include "web_preview.h"
 
+#include <ctype.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -22,177 +23,253 @@
 #include "freertos/task.h"
 #include "sdkconfig.h"
 #include "servo_ctrl.h"
+#include "web_auth.h"
 
 static const char *TAG = "web_preview";
 
 #define CAPTURE_JPEG_QUALITY 45
+#define WEB_BODY_MAX         512
+#define WEB_COOKIE_MAX       256
+#define WEB_PASSWORD_MAX     63
 
 static httpd_handle_t s_http_server;
 static bool s_started;
 
-static const char INDEX_HTML[] =
+static const char LOGIN_HTML[] =
     "<!doctype html>"
-    "<html lang=\"zh-CN\">"
-    "<head>"
+    "<html lang=\"zh-CN\"><head>"
     "<meta charset=\"utf-8\">"
     "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">"
-    "<meta name=\"theme-color\" content=\"#132a27\">"
-    "<title>ESP32 智能锁</title>"
+    "<meta name=\"theme-color\" content=\"#17332e\">"
+    "<title>ESP32 智能门锁后台登录</title>"
     "<style>"
-    ":root{--ink:#142523;--muted:#62736f;--paper:#f3f6f4;--panel:#fff;--line:#d5dfda;"
-    "--accent:#087a72;--accent-dark:#075f59;--warm:#d96c27;--danger:#aa3d36;--ok:#17735d}"
+    ":root{--ink:#172521;--muted:#687772;--line:#d5dfda;--paper:#edf3f0;"
+    "--panel:#fff;--accent:#08766d;--accent-dark:#075d57;--danger:#a13e37}"
+    "*{box-sizing:border-box}"
+    "body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px 16px;"
+    "color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,\"Segoe UI\","
+    "\"Microsoft YaHei\",sans-serif;background:linear-gradient(150deg,#dce9e4,#f5f7f5 58%,#e8efec)}"
+    ".login{width:min(100%,390px);background:var(--panel);border:1px solid var(--line);"
+    "border-radius:8px;padding:28px 24px;box-shadow:0 18px 48px rgba(25,55,47,.14)}"
+    ".brand{display:flex;align-items:center;gap:11px;margin-bottom:24px}"
+    ".mark{width:9px;height:31px;border-radius:3px;background:#df8c43;flex:none}"
+    "h1{font-size:21px;line-height:1.35;margin:0;font-weight:700;letter-spacing:0}"
+    "label{display:block;margin:15px 0 7px;color:#40534d;font-size:13px;font-weight:650}"
+    "input{width:100%;min-height:48px;border:1px solid #bdcbc5;border-radius:7px;"
+    "padding:11px 13px;background:#fbfdfc;color:var(--ink);font:inherit;font-size:16px}"
+    "input:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px rgba(8,118,109,.12)}"
+    "button{width:100%;min-height:49px;margin-top:20px;border:1px solid var(--accent);"
+    "border-radius:7px;background:var(--accent);color:#fff;font:inherit;font-size:15px;"
+    "font-weight:700;cursor:pointer}"
+    "button:hover:not(:disabled){background:var(--accent-dark);border-color:var(--accent-dark)}"
+    "button:disabled{opacity:.6;cursor:wait}"
+    ".error{min-height:22px;margin:13px 0 0;color:var(--danger);font-size:13px;line-height:1.5}"
+    ".hint{margin:12px 0 0;color:var(--muted);font-size:12px;line-height:1.6}"
+    "</style></head><body>"
+    "<main class=\"login\">"
+    "<div class=\"brand\"><span class=\"mark\"></span><h1>ESP32 智能门锁后台登录</h1></div>"
+    "<form id=\"loginForm\">"
+    "<label for=\"user\">用户名</label>"
+    "<input id=\"user\" name=\"user\" value=\"admin\" autocomplete=\"username\" required>"
+    "<label for=\"pass\">密码</label>"
+    "<input id=\"pass\" name=\"pass\" type=\"password\" autocomplete=\"current-password\" required>"
+    "<button id=\"submit\" type=\"submit\">登录</button>"
+    "<p class=\"error\" id=\"error\" role=\"alert\"></p>"
+    "<p class=\"hint\">仅允许受信任的局域网设备访问。</p>"
+    "</form></main>"
+    "<script>"
+    "const form=document.getElementById('loginForm'),submit=document.getElementById('submit'),"
+    "error=document.getElementById('error');"
+    "form.addEventListener('submit',async event=>{event.preventDefault();submit.disabled=true;"
+    "error.textContent='';"
+    "try{const response=await fetch('/api/login',{method:'POST',cache:'no-store',"
+    "headers:{'Content-Type':'application/x-www-form-urlencoded'},"
+    "body:new URLSearchParams(new FormData(form))});"
+    "let data={};try{data=await response.json()}catch(_){}"
+    "if(response.ok&&data.ok){location.replace('/');return}"
+    "error.textContent=data.message||(response.status===429?"
+    "'登录失败次数过多，请稍后重试':'用户名或密码错误')}"
+    "catch(_){error.textContent='无法连接后台，请检查网络'}"
+    "finally{submit.disabled=false}});"
+    "</script></body></html>";
+
+static const char INDEX_HTML[] =
+    "<!doctype html>"
+    "<html lang=\"zh-CN\"><head>"
+    "<meta charset=\"utf-8\">"
+    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">"
+    "<meta name=\"theme-color\" content=\"#17332e\">"
+    "<title>ESP32 智能门锁后台</title>"
+    "<style>"
+    ":root{--ink:#172521;--muted:#687772;--paper:#eef3f1;--panel:#fff;"
+    "--line:#d3ddd8;--accent:#08766d;--accent-dark:#075d57;--warm:#c86d25;"
+    "--danger:#a13e37;--ok:#18745c}"
     "*{box-sizing:border-box}"
     "html{background:var(--paper)}"
     "body{margin:0;color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,\"Segoe UI\","
-    "\"Microsoft YaHei\",sans-serif;background:linear-gradient(180deg,#e7efeb 0,#f7f8f7 360px)}"
-    "header{background:#132a27;color:#fff}"
-    ".header-inner{max-width:880px;margin:0 auto;padding:18px 20px;display:flex;align-items:center;"
-    "justify-content:space-between;gap:16px}"
-    ".brand{display:flex;align-items:center;gap:11px;min-width:0}"
-    ".mark{width:10px;height:28px;border-radius:3px;background:#f0a35e;flex:none}"
-    ".brand h1{font-size:19px;line-height:1.2;margin:0;font-weight:650;letter-spacing:0}"
-    ".header-state{font-size:13px;color:#bcd2cb;white-space:nowrap}"
-    "main{max-width:880px;margin:0 auto;padding:20px 16px 44px}"
-    ".viewer{position:relative;background:#091613;border:1px solid #263b37;border-radius:8px;"
-    "overflow:hidden;box-shadow:0 12px 28px rgba(10,37,32,.16)}"
-    ".camera{display:block;width:100%;aspect-ratio:4/3;object-fit:contain;background:#091613}"
-    ".view-meta{position:absolute;left:12px;right:12px;bottom:11px;display:flex;justify-content:"
-    "space-between;gap:12px;color:#eef8f4;font-size:12px;text-shadow:0 1px 4px #000}"
-    ".live-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#f0a35e;"
-    "margin-right:6px;vertical-align:1px}"
-    ".metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:14px 0}"
-    ".metric{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:13px 14px;"
-    "min-width:0}"
-    ".metric span{display:block;color:var(--muted);font-size:12px;margin-bottom:7px}"
-    ".metric strong{display:block;font-size:17px;line-height:1.2;color:#53635f;white-space:nowrap}"
-    ".metric strong.ok{color:var(--ok)}"
-    ".metric strong.warn{color:var(--danger)}"
-    ".servo-panel{margin-top:14px;background:var(--panel);border:1px solid var(--line);"
-    "border-radius:8px;overflow:hidden}"
-    ".servo-head{display:flex;align-items:center;justify-content:space-between;gap:12px;"
-    "padding:11px 13px;border-bottom:1px solid var(--line);font-size:13px}"
-    ".servo-head span{color:var(--muted)}"
-    ".servo-head strong{font-size:19px;line-height:1;color:var(--accent-dark);"
-    "font-variant-numeric:tabular-nums}"
-    ".servo-actions{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:7px;padding:10px}"
-    ".servo-actions button{min-height:42px;padding:7px 8px;text-align:center;font-size:12px;"
-    "line-height:1.2;white-space:normal}"
-    ".servo-actions button.active{background:#dcece7;border-color:var(--accent);color:var(--accent-dark)}"
-    ".servo-actions button.servo-test{border-color:#e7b38f;color:#9a4712}"
-    ".controls{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}"
-    ".tune{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:7px;margin-top:10px}"
-    ".tune button{min-height:38px;padding:7px 8px;border-color:#c9d5d0;font-size:12px;"
-    "line-height:1.25;white-space:normal}"
-    ".tune button.active{background:#dcece7;border-color:var(--accent);color:var(--accent-dark)}"
-    "button{appearance:none;border:1px solid #bfcec8;border-radius:7px;background:#fff;color:var(--ink);"
-    "min-height:46px;padding:10px 13px;font:inherit;font-size:14px;font-weight:600;cursor:pointer;"
-    "transition:background .15s,border-color .15s,transform .15s}"
-    "button:active{transform:translateY(1px)}"
-    "button:disabled{opacity:.55;cursor:wait}"
+    "\"Microsoft YaHei\",sans-serif;background:#eef3f1}"
+    "header{background:#17332e;color:#fff}"
+    ".header-inner{max-width:900px;margin:0 auto;padding:17px 20px;display:flex;"
+    "align-items:center;justify-content:space-between;gap:14px}"
+    ".brand{display:flex;align-items:center;gap:10px;min-width:0}"
+    ".mark{width:9px;height:28px;border-radius:3px;background:#e69a54;flex:none}"
+    "h1{font-size:19px;line-height:1.2;margin:0;font-weight:700;letter-spacing:0}"
+    ".header-state{font-size:13px;color:#c5d8d1;white-space:nowrap}"
+    "main{max-width:900px;margin:0 auto;padding:18px 16px 46px}"
+    ".viewer{position:relative;overflow:hidden;border:1px solid #263c36;border-radius:8px;"
+    "background:#091512;box-shadow:0 12px 28px rgba(15,40,33,.15)}"
+    ".camera{display:block;width:100%;aspect-ratio:4/3;object-fit:contain;background:#091512}"
+    ".view-meta{position:absolute;left:12px;right:12px;bottom:10px;display:flex;"
+    "justify-content:space-between;gap:12px;color:#edf7f3;font-size:12px;text-shadow:0 1px 4px #000}"
+    ".live-dot{display:inline-block;width:7px;height:7px;border-radius:50%;"
+    "background:#e69a54;margin-right:6px}"
+    ".toolbar{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:12px 0}"
+    ".toolbar button{min-height:39px;font-size:12px;line-height:1.2;white-space:normal}"
+    ".toolbar button.active{border-color:var(--accent);background:#dcece7;color:var(--accent-dark)}"
+    ".metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px}"
+    ".metric,.panel{background:var(--panel);border:1px solid var(--line);border-radius:8px}"
+    ".metric{padding:12px 13px;min-width:0}"
+    ".metric span{display:block;margin-bottom:7px;color:var(--muted);font-size:12px}"
+    ".metric strong{display:block;color:#53645e;font-size:17px;line-height:1.2;white-space:nowrap}"
+    ".metric strong.ok{color:var(--ok)}.metric strong.warn{color:var(--danger)}"
+    ".grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px}"
+    ".panel{padding:14px;min-width:0}"
+    ".panel h2{margin:0 0 12px;font-size:15px;line-height:1.25;font-weight:700}"
+    ".actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}"
+    ".servo-value{display:flex;align-items:center;justify-content:space-between;gap:12px;"
+    "margin-bottom:10px;color:var(--muted);font-size:13px}"
+    ".servo-value strong{color:var(--accent-dark);font-size:21px;font-variant-numeric:tabular-nums}"
+    ".servo-actions{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:7px}"
+    ".servo-actions button{min-height:42px;padding:7px 5px;font-size:12px;line-height:1.2}"
+    ".servo-actions button.active{border-color:var(--accent);background:#dcece7;color:var(--accent-dark)}"
+    ".security{margin-top:12px}"
+    ".security-form{display:grid;grid-template-columns:1fr 1fr auto auto;gap:9px;align-items:end}"
+    ".field label{display:block;margin-bottom:6px;color:var(--muted);font-size:12px}"
+    ".field input{width:100%;min-height:44px;border:1px solid #bdcbc5;border-radius:7px;"
+    "padding:9px 11px;background:#fbfdfc;color:var(--ink);font:inherit;font-size:14px}"
+    ".field input:focus{outline:none;border-color:var(--accent);"
+    "box-shadow:0 0 0 3px rgba(8,118,109,.12)}"
+    "button{appearance:none;min-height:42px;border:1px solid #bdcbc5;border-radius:7px;"
+    "padding:9px 12px;background:#fff;color:var(--ink);font:inherit;font-size:13px;"
+    "font-weight:650;cursor:pointer}"
     "button:hover:not(:disabled){border-color:#8da9a0;background:#f8fbfa}"
-    "button.primary{background:var(--accent);border-color:var(--accent);color:#fff;grid-column:1/-1}"
-    "button.primary:hover:not(:disabled){background:var(--accent-dark);border-color:var(--accent-dark)}"
-    "button.warm{border-color:#e7b38f;color:#9a4712}"
-    "button.danger{border-color:#e0b2ae;color:var(--danger)}"
-    ".snapshot{margin-top:14px;background:var(--panel);border:1px solid var(--line);border-radius:8px;"
-    "overflow:hidden}"
-    ".snapshot-head{display:flex;align-items:center;justify-content:space-between;padding:10px 12px;"
-    "border-bottom:1px solid var(--line);font-size:13px;font-weight:650}"
-    ".snapshot img{display:block;width:100%;max-height:70vh;object-fit:contain;background:#091613}"
-    ".link-button{border:0;background:transparent;color:var(--muted);min-height:32px;padding:4px 8px;"
-    "font-size:13px}"
-    ".toast{position:fixed;left:50%;bottom:max(22px,env(safe-area-inset-bottom));transform:"
-    "translate(-50%,20px);max-width:calc(100% - 32px);padding:11px 16px;border-radius:7px;"
-    "background:#132a27;color:#fff;font-size:14px;box-shadow:0 8px 22px rgba(0,0,0,.22);"
-    "opacity:0;pointer-events:none;transition:opacity .2s,transform .2s}"
+    "button:disabled{opacity:.55;cursor:wait}"
+    "button.primary{border-color:var(--accent);background:var(--accent);color:#fff}"
+    "button.primary:hover:not(:disabled){border-color:var(--accent-dark);background:var(--accent-dark)}"
+    "button.warm{border-color:#e7b38f;color:#994817}"
+    "button.danger{border-color:#dfb1ad;color:var(--danger)}"
+    ".snapshot{margin-top:12px;overflow:hidden}"
+    ".snapshot-head{display:flex;align-items:center;justify-content:space-between;"
+    "padding:10px 12px;border-bottom:1px solid var(--line);font-size:13px;font-weight:650}"
+    ".snapshot img{display:block;width:100%;max-height:70vh;object-fit:contain;background:#091512}"
+    ".link-button{min-height:30px;border:0;background:transparent;color:var(--muted);padding:3px 7px}"
+    ".toast{position:fixed;left:50%;bottom:max(22px,env(safe-area-inset-bottom));"
+    "transform:translate(-50%,18px);max-width:calc(100% - 32px);padding:11px 16px;"
+    "border-radius:7px;background:#17332e;color:#fff;font-size:14px;"
+    "box-shadow:0 8px 22px rgba(0,0,0,.22);opacity:0;pointer-events:none;"
+    "transition:opacity .2s,transform .2s}"
     ".toast.show{opacity:1;transform:translate(-50%,0)}"
-    ".toast.error{background:#87362f}"
-    "@media(max-width:560px){"
-    ".header-inner{padding:15px 16px}.brand h1{font-size:17px}main{padding-top:14px}"
-    ".metrics{gap:7px}.metric{padding:11px 10px}.metric strong{font-size:15px}"
-    ".tune{grid-template-columns:repeat(2,minmax(0,1fr))}"
-    ".servo-actions{grid-template-columns:repeat(2,minmax(0,1fr))}"
-    ".controls{grid-template-columns:1fr}button.primary{grid-column:auto}"
+    ".toast.error{background:#87372f}"
+    "@media(max-width:680px){"
+    ".grid{grid-template-columns:1fr}.security-form{grid-template-columns:1fr 1fr}"
+    ".security-form button{width:100%}"
     "}"
-    "</style>"
-    "</head>"
-    "<body>"
+    "@media(max-width:520px){"
+    ".header-inner{padding:14px 15px}.brand h1{font-size:17px}main{padding:12px 10px 34px}"
+    ".metrics{grid-template-columns:1fr}.toolbar{grid-template-columns:1fr 1fr}"
+    ".actions{grid-template-columns:1fr}.servo-actions{grid-template-columns:1fr 1fr}"
+    ".security-form{grid-template-columns:1fr}"
+    "}"
+    "</style></head><body>"
     "<header><div class=\"header-inner\"><div class=\"brand\"><span class=\"mark\"></span>"
-    "<h1>ESP32 智能锁</h1></div><span class=\"header-state\" id=\"mode\">模式 --</span></div></header>"
-    "<main>"
-    "<section class=\"viewer\" aria-label=\"实时摄像头画面\">"
-    "<img class=\"camera\" id=\"live\" alt=\"摄像头实时画面\">"
+    "<h1>ESP32 智能门锁后台</h1></div><span class=\"header-state\" id=\"mode\">模式 --</span>"
+    "</div></header><main>"
+    "<section class=\"viewer\"><img class=\"camera\" id=\"live\" alt=\"摄像头实时画面\">"
     "<div class=\"view-meta\"><span><i class=\"live-dot\"></i>实时画面</span>"
-    "<span id=\"cameraState\">连接中</span></div>"
-    "</section>"
-    "<section class=\"tune\" aria-label=\"摄像头画面调节\">"
-    "<button class=\"active\" data-preset=\"0\">抗横纹(默认div7)</button>"
-    "<button data-preset=\"1\">极慢抗干扰(div15)</button>"
-    "<button data-preset=\"2\">提亮(4X增益)</button>"
-    "<button data-preset=\"3\">较快帧率(div3)</button>"
-    "</section>"
-    "<section class=\"metrics\" aria-label=\"设备状态\">"
+    "<span id=\"cameraState\">连接中</span></div></section>"
+    "<section class=\"toolbar\" aria-label=\"摄像头画面预设\">"
+    "<button class=\"active\" data-preset=\"0\">抗横纹 默认</button>"
+    "<button data-preset=\"1\">极慢抗干扰</button>"
+    "<button data-preset=\"2\">提亮 4X</button>"
+    "<button data-preset=\"3\">较快帧率</button></section>"
+    "<section class=\"metrics\">"
     "<div class=\"metric\"><span>BLE iBeacon</span><strong id=\"ble\">--</strong></div>"
     "<div class=\"metric\"><span>人脸验证</span><strong id=\"face\">--</strong></div>"
     "<div class=\"metric\"><span>已录入人脸</span><strong id=\"enrolled\">--</strong></div>"
     "</section>"
-    "<section class=\"controls\" aria-label=\"摄像头与开锁操作\">"
+    "<div class=\"grid\">"
+    "<section class=\"panel\"><h2>门锁操作</h2><div class=\"actions\">"
     "<button class=\"primary\" id=\"capture\">刷新抓拍</button>"
-    "<button class=\"warm\" id=\"verify\">模拟人脸通过 (触发开锁测试)</button>"
+    "<button class=\"warm\" id=\"verify\">模拟人脸通过</button>"
     "<button id=\"enroll\">人脸录入</button>"
     "<button class=\"danger\" id=\"clear\">清空人脸</button>"
-    "</section>"
-    "<section class=\"servo-panel\" aria-label=\"Servo angle tuning\">"
-    "<div class=\"servo-head\"><span>&#x5F53;&#x524D;&#x8235;&#x673A;&#x89D2;&#x5EA6;</span>"
+    "</div></section>"
+    "<section class=\"panel\"><h2>舵机角度</h2>"
+    "<div class=\"servo-value\"><span>当前开锁角度</span>"
     "<strong><span id=\"servoAngle\">--</span>&deg;</strong></div>"
     "<div class=\"servo-actions\">"
     "<button data-servo-angle=\"200\">200&deg;</button>"
     "<button data-servo-angle=\"230\">230&deg;</button>"
     "<button data-servo-angle=\"260\">260&deg;</button>"
-    "<button class=\"servo-test\" id=\"servoTest\">"
-    "&#x6D4B;&#x8BD5;&#x8235;&#x673A;&#x62C9;&#x52A8;</button>"
-    "</div></section>"
-    "<section class=\"snapshot\" id=\"snapshotPanel\" hidden>"
+    "<button id=\"servoTest\">测试舵机</button>"
+    "</div></section></div>"
+    "<section class=\"panel security\"><h2>后台安全设置</h2>"
+    "<form class=\"security-form\" id=\"passwordForm\">"
+    "<div class=\"field\"><label for=\"oldPass\">原密码</label>"
+    "<input id=\"oldPass\" name=\"old_pass\" type=\"password\" "
+    "autocomplete=\"current-password\" required></div>"
+    "<div class=\"field\"><label for=\"newPass\">新密码</label>"
+    "<input id=\"newPass\" name=\"new_pass\" type=\"password\" minlength=\"6\" maxlength=\"63\" "
+    "autocomplete=\"new-password\" required></div>"
+    "<button class=\"primary\" id=\"changePassword\" type=\"submit\">修改密码</button>"
+    "<button class=\"danger\" id=\"logout\" type=\"button\">退出登录</button>"
+    "</form></section>"
+    "<section class=\"panel snapshot\" id=\"snapshotPanel\" hidden>"
     "<div class=\"snapshot-head\"><span>最近抓拍</span>"
     "<button class=\"link-button\" id=\"closeSnapshot\">关闭</button></div>"
-    "<img id=\"snapshot\" alt=\"最近一次抓拍\">"
-    "</section>"
+    "<img id=\"snapshot\" alt=\"最近一次抓拍\"></section>"
     "<div class=\"toast\" id=\"toast\" role=\"status\" aria-live=\"polite\"></div>"
-    "</main>"
-    "<script>"
+    "</main><script>"
     "const $=id=>document.getElementById(id);"
     "let toastTimer=0,snapshotUrl='',frameTimer=0,frameRequest=0,previewPaused=false;"
     "function toast(message,error=false){const el=$('toast');el.textContent=message;"
     "el.className='toast show'+(error?' error':'');clearTimeout(toastTimer);"
-    "toastTimer=setTimeout(()=>el.className='toast',2600)}"
+    "toastTimer=setTimeout(()=>el.className='toast',2800)}"
+    "function authRedirect(response){if(response.status===401){"
+    "location.replace('/login');throw new Error('未登录或会话已过期')}return response}"
     "function setState(id,ok,yes,no){const el=$(id);el.textContent=ok?yes:no;"
     "el.className=ok?'ok':'warn'}"
-    "async function requestJson(url,options={}){const response=await fetch(url,"
-    "{cache:'no-store',...options});let data={};try{data=await response.json()}catch(_){}"
+    "async function requestJson(url,options={}){const response=authRedirect(await fetch(url,"
+    "{cache:'no-store',...options}));let data={};try{data=await response.json()}catch(_){}"
     "return {response,data}}"
     "async function refreshStatus(){try{const {response,data}=await requestJson('/status');"
     "if(!response.ok)throw new Error('status');setState('ble',data.ble_ok,'已匹配','未匹配');"
     "setState('face',data.face_ok,'已通过','未通过');$('enrolled').textContent=String(data.enrolled);"
-    "$('mode').textContent='模式 '+(data.mode||'--');}catch(_){"
+    "$('mode').textContent='模式 '+(data.mode||'--');"
+    "const angle=Number(data.servo_angle);$('servoAngle').textContent=String(angle);"
+    "document.querySelectorAll('[data-servo-angle]').forEach(item=>item.classList.toggle("
+    "'active',Number(item.dataset.servoAngle)===angle))}catch(_){"
     "setState('ble',false,'已匹配','离线');setState('face',false,'已通过','离线')}}"
     "function nextFrame(){if(previewPaused)return;const request=++frameRequest,image=$('live');"
     "image.onload=()=>{if(request!==frameRequest)return;$('cameraState').textContent='实时';"
-    "frameTimer=setTimeout(nextFrame,30)};image.onerror=()=>{if(request!==frameRequest)return;"
+    "frameTimer=setTimeout(nextFrame,80)};image.onerror=()=>{if(request!==frameRequest)return;"
     "$('cameraState').textContent='重连中';frameTimer=setTimeout(nextFrame,1200)};"
     "image.src='/capture?t='+Date.now()}"
     "function pausePreview(paused){previewPaused=paused;clearTimeout(frameTimer);"
     "if(paused){frameRequest++;$('live').removeAttribute('src')}else nextFrame()}"
     "async function capture(){pausePreview(true);const button=$('capture');button.disabled=true;"
-    "$('cameraState').textContent='抓拍中';try{const response=await fetch('/capture?t='+Date.now(),"
-    "{cache:'no-store'});if(!response.ok)throw new Error('capture');const blob=await response.blob();"
-    "if(snapshotUrl)URL.revokeObjectURL(snapshotUrl);snapshotUrl=URL.createObjectURL(blob);"
-    "$('snapshot').src=snapshotUrl;$('snapshotPanel').hidden=false;$('cameraState').textContent='实时';"
-    "toast('抓拍已更新')}catch(_){$('cameraState').textContent='抓拍失败';"
-    "toast('抓拍失败，请检查摄像头连接',true)}finally{button.disabled=false;pausePreview(false)}}"
+    "$('cameraState').textContent='抓拍中';try{const response=authRedirect(await fetch("
+    "'/capture?t='+Date.now(),{cache:'no-store'}));if(!response.ok)throw new Error('capture');"
+    "const blob=await response.blob();if(snapshotUrl)URL.revokeObjectURL(snapshotUrl);"
+    "snapshotUrl=URL.createObjectURL(blob);$('snapshot').src=snapshotUrl;"
+    "$('snapshotPanel').hidden=false;$('cameraState').textContent='实时';"
+    "toast('抓拍已更新')}catch(error){$('cameraState').textContent='抓拍失败';"
+    "toast(error.message||'抓拍失败，请检查摄像头连接',true)}"
+    "finally{button.disabled=false;pausePreview(false)}}"
     "async function postAction(url,successText){try{const {response,data}=await requestJson("
-    "url,{method:'POST'});if(!response.ok||data.ok===false)throw new Error(data.message||'操作失败');"
-    "toast(data.message||successText);await refreshStatus()}catch(error){"
-    "toast(error.message||'操作失败',true)}}"
+    "url,{method:'POST'});if(!response.ok||data.ok===false)"
+    "throw new Error(data.message||'操作失败');toast(data.message||successText);"
+    "await refreshStatus()}catch(error){toast(error.message||'操作失败',true)}}"
     "async function applyTune(button){const buttons=document.querySelectorAll('[data-preset]');"
     "buttons.forEach(item=>item.disabled=true);try{const {response,data}=await requestJson("
     "'/api/cam_tune?p='+button.dataset.preset,{method:'POST'});"
@@ -200,26 +277,21 @@ static const char INDEX_HTML[] =
     "buttons.forEach(item=>item.classList.toggle('active',item===button));"
     "toast(button.textContent+' 已切换')}catch(error){toast(error.message||'切换失败',true)}"
     "finally{buttons.forEach(item=>item.disabled=false)}}"
-    "async function refreshServoAngle(){try{const {response,data}=await requestJson('/status');"
-    "if(!response.ok)return;const angle=Number(data.servo_angle);$('servoAngle').textContent=String(angle);"
-    "document.querySelectorAll('[data-servo-angle]').forEach(item=>item.classList.toggle("
-    "'active',Number(item.dataset.servoAngle)===angle))}catch(_){}}"
     "async function setServoAngle(button){const buttons=document.querySelectorAll('[data-servo-angle]');"
     "buttons.forEach(item=>item.disabled=true);try{const {response,data}=await requestJson("
     "'/api/servo_angle?a='+button.dataset.servoAngle,{method:'POST'});"
-    "if(!response.ok||data.ok===false)throw new Error(data.message||'Servo angle update failed');"
+    "if(!response.ok||data.ok===false)throw new Error(data.message||'角度设置失败');"
     "$('servoAngle').textContent=String(data.angle);"
     "buttons.forEach(item=>item.classList.toggle('active',item===button));"
-    "toast('\\u89d2\\u5ea6\\u5df2\\u8bbe\\u4e3a '+data.angle+'\\u00b0')}catch(error){"
-    "toast(error.message||'Servo angle update failed',true)}finally{"
-    "buttons.forEach(item=>item.disabled=false)}}"
+    "toast('角度已设为 '+data.angle+'°')}catch(error){"
+    "toast(error.message||'角度设置失败',true)}"
+    "finally{buttons.forEach(item=>item.disabled=false)}}"
     "async function testServo(){const buttons=document.querySelectorAll("
     "'[data-servo-angle],#servoTest');buttons.forEach(item=>item.disabled=true);try{"
     "const {response,data}=await requestJson('/api/servo_test',{method:'POST'});"
-    "if(!response.ok||data.ok===false)throw new Error(data.message||'Servo test failed');"
-    "toast('\\u6d4b\\u8bd5\\u5df2\\u53d1\\u9001')}catch(error){"
-    "toast(error.message||'Servo test failed',true)}finally{"
-    "buttons.forEach(item=>item.disabled=false)}}"
+    "if(!response.ok||data.ok===false)throw new Error(data.message||'舵机测试失败');"
+    "toast('测试已发送')}catch(error){toast(error.message||'舵机测试失败',true)}"
+    "finally{buttons.forEach(item=>item.disabled=false)}}"
     "$('capture').addEventListener('click',capture);"
     "$('verify').addEventListener('click',()=>postAction('/api/face_verify','已触发人脸验证'));"
     "$('enroll').addEventListener('click',async()=>{pausePreview(true);"
@@ -231,11 +303,23 @@ static const char INDEX_HTML[] =
     "button.addEventListener('click',()=>setServoAngle(button)));"
     "$('servoTest').addEventListener('click',testServo);"
     "$('closeSnapshot').addEventListener('click',()=>{$('snapshotPanel').hidden=true});"
-    "refreshStatus();refreshServoAngle();nextFrame();setInterval(refreshStatus,2500);"
-    "setInterval(refreshServoAngle,2500);"
-    "</script>"
-    "</body>"
-    "</html>";
+    "$('passwordForm').addEventListener('submit',async event=>{event.preventDefault();"
+    "const button=$('changePassword');button.disabled=true;try{const {response,data}="
+    "await requestJson('/api/change_password',{method:'POST',"
+    "headers:{'Content-Type':'application/x-www-form-urlencoded'},"
+    "body:new URLSearchParams({old_pass:$('oldPass').value,new_pass:$('newPass').value})});"
+    "if(!response.ok||data.ok===false)throw new Error(data.message||'密码修改失败');"
+    "toast(data.message||'密码修改成功，请重新登录');"
+    "setTimeout(()=>location.replace('/login'),900)}"
+    "catch(error){toast(error.message||'密码修改失败',true)}"
+    "finally{button.disabled=false}});"
+    "$('logout').addEventListener('click',async()=>{try{await requestJson('/api/logout',"
+    "{method:'POST'})}finally{location.replace('/login')}});"
+    "refreshStatus();nextFrame();setInterval(refreshStatus,2500);"
+    "</script></body></html>";
+
+static const char UNAUTHORIZED_JSON[] =
+    "{\"ok\":false,\"message\":\"未登录或会话已过期\"}";
 
 static esp_err_t send_json(httpd_req_t *req, const char *json, const char *status)
 {
@@ -244,23 +328,409 @@ static esp_err_t send_json(httpd_req_t *req, const char *json, const char *statu
     }
     httpd_resp_set_type(req, "application/json; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "X-Content-Type-Options", "nosniff");
     return httpd_resp_sendstr(req, json);
+}
+
+static esp_err_t send_unauthorized(httpd_req_t *req)
+{
+    return send_json(req, UNAUTHORIZED_JSON, "401 Unauthorized");
+}
+
+static bool get_cookie_header(httpd_req_t *req, char *buffer, size_t capacity)
+{
+    size_t length = httpd_req_get_hdr_value_len(req, "Cookie");
+    if (length == 0 || length >= capacity) {
+        return false;
+    }
+    return httpd_req_get_hdr_value_str(req, "Cookie", buffer, capacity) == ESP_OK;
+}
+
+static bool request_is_authenticated(httpd_req_t *req)
+{
+    char cookie[WEB_COOKIE_MAX];
+    return get_cookie_header(req, cookie, sizeof(cookie)) &&
+           web_auth_check_cookie(cookie);
+}
+
+static esp_err_t read_request_body(httpd_req_t *req, char *buffer, size_t capacity)
+{
+    if (req->content_len == 0 || req->content_len >= capacity) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    size_t received = 0;
+    while (received < req->content_len) {
+        int result = httpd_req_recv(req, buffer + received,
+                                    req->content_len - received);
+        if (result == HTTPD_SOCK_ERR_TIMEOUT) {
+            continue;
+        }
+        if (result <= 0) {
+            return ESP_FAIL;
+        }
+        received += (size_t)result;
+    }
+    buffer[received] = '\0';
+    return ESP_OK;
+}
+
+static int hex_digit_value(char ch)
+{
+    if (ch >= '0' && ch <= '9') {
+        return ch - '0';
+    }
+    if (ch >= 'a' && ch <= 'f') {
+        return ch - 'a' + 10;
+    }
+    if (ch >= 'A' && ch <= 'F') {
+        return ch - 'A' + 10;
+    }
+    return -1;
+}
+
+static bool url_decode(const char *source, size_t source_len,
+                       char *dest, size_t dest_capacity)
+{
+    size_t out = 0;
+    for (size_t i = 0; i < source_len; i++) {
+        unsigned char ch = (unsigned char)source[i];
+        if (ch == '+') {
+            ch = ' ';
+        } else if (ch == '%' && i + 2 < source_len) {
+            int high = hex_digit_value(source[i + 1]);
+            int low = hex_digit_value(source[i + 2]);
+            if (high < 0 || low < 0) {
+                return false;
+            }
+            ch = (unsigned char)((high << 4) | low);
+            i += 2;
+        }
+        if (ch == '\0' || out + 1 >= dest_capacity) {
+            return false;
+        }
+        dest[out++] = (char)ch;
+    }
+    dest[out] = '\0';
+    return true;
+}
+
+static bool form_get_value(const char *body, const char *key,
+                           char *out, size_t out_capacity)
+{
+    size_t key_len = strlen(key);
+    const char *cursor = body;
+
+    while (*cursor != '\0') {
+        const char *segment_end = strchr(cursor, '&');
+        if (segment_end == NULL) {
+            segment_end = cursor + strlen(cursor);
+        }
+        const char *equals = memchr(cursor, '=', (size_t)(segment_end - cursor));
+        if (equals != NULL &&
+            (size_t)(equals - cursor) == key_len &&
+            memcmp(cursor, key, key_len) == 0) {
+            return url_decode(equals + 1, (size_t)(segment_end - equals - 1),
+                              out, out_capacity);
+        }
+        if (*segment_end == '\0') {
+            break;
+        }
+        cursor = segment_end + 1;
+    }
+    return false;
+}
+
+static bool append_utf8(uint32_t codepoint, char *out, size_t capacity, size_t *out_pos)
+{
+    char encoded[4];
+    size_t encoded_len;
+
+    if (codepoint <= 0x7f) {
+        encoded[0] = (char)codepoint;
+        encoded_len = 1;
+    } else if (codepoint <= 0x7ff) {
+        encoded[0] = (char)(0xc0 | (codepoint >> 6));
+        encoded[1] = (char)(0x80 | (codepoint & 0x3f));
+        encoded_len = 2;
+    } else if (codepoint <= 0xffff) {
+        if (codepoint >= 0xd800 && codepoint <= 0xdfff) {
+            return false;
+        }
+        encoded[0] = (char)(0xe0 | (codepoint >> 12));
+        encoded[1] = (char)(0x80 | ((codepoint >> 6) & 0x3f));
+        encoded[2] = (char)(0x80 | (codepoint & 0x3f));
+        encoded_len = 3;
+    } else if (codepoint <= 0x10ffff) {
+        encoded[0] = (char)(0xf0 | (codepoint >> 18));
+        encoded[1] = (char)(0x80 | ((codepoint >> 12) & 0x3f));
+        encoded[2] = (char)(0x80 | ((codepoint >> 6) & 0x3f));
+        encoded[3] = (char)(0x80 | (codepoint & 0x3f));
+        encoded_len = 4;
+    } else {
+        return false;
+    }
+
+    if (*out_pos + encoded_len + 1 > capacity) {
+        return false;
+    }
+    memcpy(out + *out_pos, encoded, encoded_len);
+    *out_pos += encoded_len;
+    return true;
+}
+
+static bool parse_json_unicode_escape(const char **cursor, uint32_t *codepoint)
+{
+    const char *p = *cursor;
+    uint32_t value = 0;
+    for (int i = 0; i < 4; i++) {
+        int digit = hex_digit_value(*p++);
+        if (digit < 0) {
+            return false;
+        }
+        value = (value << 4) | (uint32_t)digit;
+    }
+
+    if (value >= 0xd800 && value <= 0xdbff &&
+        p[0] == '\\' && p[1] == 'u') {
+        const char *low_start = p + 2;
+        uint32_t low = 0;
+        bool valid = true;
+        for (int i = 0; i < 4; i++) {
+            int digit = hex_digit_value(low_start[i]);
+            if (digit < 0) {
+                valid = false;
+                break;
+            }
+            low = (low << 4) | (uint32_t)digit;
+        }
+        if (valid && low >= 0xdc00 && low <= 0xdfff) {
+            value = 0x10000 + ((value - 0xd800) << 10) + (low - 0xdc00);
+            p = low_start + 4;
+        }
+    }
+
+    *cursor = p;
+    *codepoint = value;
+    return true;
+}
+
+static bool json_get_string(const char *body, const char *key,
+                            char *out, size_t out_capacity)
+{
+    char pattern[32];
+    int pattern_len = snprintf(pattern, sizeof(pattern), "\"%s\"", key);
+    if (pattern_len <= 0 || (size_t)pattern_len >= sizeof(pattern)) {
+        return false;
+    }
+
+    const char *cursor = strstr(body, pattern);
+    if (cursor == NULL) {
+        return false;
+    }
+    cursor += strlen(pattern);
+    while (isspace((unsigned char)*cursor)) {
+        cursor++;
+    }
+    if (*cursor++ != ':') {
+        return false;
+    }
+    while (isspace((unsigned char)*cursor)) {
+        cursor++;
+    }
+    if (*cursor++ != '"') {
+        return false;
+    }
+
+    size_t out_pos = 0;
+    while (*cursor != '\0') {
+        unsigned char ch = (unsigned char)*cursor++;
+        if (ch == '"') {
+            out[out_pos] = '\0';
+            return true;
+        }
+        if (ch == '\\') {
+            ch = (unsigned char)*cursor++;
+            switch (ch) {
+            case '"':
+            case '\\':
+            case '/':
+                break;
+            case 'b':
+                ch = '\b';
+                break;
+            case 'f':
+                ch = '\f';
+                break;
+            case 'n':
+                ch = '\n';
+                break;
+            case 'r':
+                ch = '\r';
+                break;
+            case 't':
+                ch = '\t';
+                break;
+            case 'u': {
+                uint32_t codepoint;
+                if (!parse_json_unicode_escape(&cursor, &codepoint) ||
+                    !append_utf8(codepoint, out, out_capacity, &out_pos)) {
+                    return false;
+                }
+                continue;
+            }
+            default:
+                return false;
+            }
+        }
+        if (ch == '\0' || out_pos + 1 >= out_capacity) {
+            return false;
+        }
+        out[out_pos++] = (char)ch;
+    }
+    return false;
+}
+
+static esp_err_t parse_body_fields(httpd_req_t *req,
+                                   const char *first_key, char *first_out,
+                                   size_t first_capacity,
+                                   const char *second_key, char *second_out,
+                                   size_t second_capacity)
+{
+    char body[WEB_BODY_MAX];
+    esp_err_t err = read_request_body(req, body, sizeof(body));
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    size_t content_type_len = httpd_req_get_hdr_value_len(req, "Content-Type");
+    char content_type[96] = {0};
+    if (content_type_len > 0 && content_type_len < sizeof(content_type)) {
+        httpd_req_get_hdr_value_str(req, "Content-Type", content_type, sizeof(content_type));
+    }
+
+    const char *first = body;
+    while (isspace((unsigned char)*first)) {
+        first++;
+    }
+    bool is_json = strstr(content_type, "application/json") != NULL || *first == '{';
+    bool first_found = is_json ?
+        json_get_string(body, first_key, first_out, first_capacity) :
+        form_get_value(body, first_key, first_out, first_capacity);
+    bool second_found = is_json ?
+        json_get_string(body, second_key, second_out, second_capacity) :
+        form_get_value(body, second_key, second_out, second_capacity);
+    return first_found && second_found ? ESP_OK : ESP_ERR_NOT_FOUND;
+}
+
+static esp_err_t login_page_handler(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "X-Content-Type-Options", "nosniff");
+    return httpd_resp_send(req, LOGIN_HTML, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t login_post_handler(httpd_req_t *req)
+{
+    char user[65] = {0};
+    char pass[WEB_PASSWORD_MAX + 1] = {0};
+    if (parse_body_fields(req, "user", user, sizeof(user),
+                          "pass", pass, sizeof(pass)) != ESP_OK) {
+        return send_json(req,
+                         "{\"ok\":false,\"message\":\"用户名或密码不能为空\"}",
+                         HTTPD_400);
+    }
+
+    char token[WEB_AUTH_TOKEN_SIZE] = {0};
+    int lockout_sec = 0;
+    if (!web_auth_verify_login(user, pass, token, sizeof(token), &lockout_sec)) {
+        if (lockout_sec > 0) {
+            char json[160];
+            snprintf(json, sizeof(json),
+                     "{\"ok\":false,\"message\":\"登录失败次数过多，请在%d秒后重试\","
+                     "\"lockout_sec\":%d}",
+                     lockout_sec, lockout_sec);
+            return send_json(req, json, "429 Too Many Requests");
+        }
+        return send_json(req,
+                         "{\"ok\":false,\"message\":\"用户名或密码错误\"}",
+                         "401 Unauthorized");
+    }
+
+    char cookie[96];
+    snprintf(cookie, sizeof(cookie),
+             "sl_sid=%s; Path=/; HttpOnly; SameSite=Strict", token);
+    httpd_resp_set_hdr(req, "Set-Cookie", cookie);
+    return send_json(req, "{\"ok\":true}", HTTPD_200);
 }
 
 static esp_err_t index_handler(httpd_req_t *req)
 {
+    if (!request_is_authenticated(req)) {
+        httpd_resp_set_status(req, "302 Found");
+        httpd_resp_set_hdr(req, "Location", "/login");
+        httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+        return httpd_resp_send(req, NULL, 0);
+    }
+
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "X-Content-Type-Options", "nosniff");
     return httpd_resp_send(req, INDEX_HTML, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t logout_handler(httpd_req_t *req)
+{
+    char cookie[WEB_COOKIE_MAX];
+    if (get_cookie_header(req, cookie, sizeof(cookie))) {
+        web_auth_logout(cookie);
+    }
+    httpd_resp_set_hdr(req, "Set-Cookie", "sl_sid=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict");
+    return send_json(req, "{\"ok\":true}", HTTPD_200);
+}
+
+static esp_err_t change_password_handler(httpd_req_t *req)
+{
+    if (!request_is_authenticated(req)) {
+        return send_unauthorized(req);
+    }
+
+    char old_pass[64] = {0};
+    char new_pass[64] = {0};
+    if (parse_body_fields(req, "old_pass", old_pass, sizeof(old_pass),
+                          "new_pass", new_pass, sizeof(new_pass)) != ESP_OK) {
+        return send_json(req,
+                         "{\"ok\":false,\"message\":\"原密码和新密码不能为空\"}",
+                         HTTPD_400);
+    }
+
+    esp_err_t err = web_auth_change_password(old_pass, new_pass);
+    if (err != ESP_OK) {
+        return send_json(req,
+                         "{\"ok\":false,\"message\":\"原密码错误或新密码长度必须为6到63位\"}",
+                         HTTPD_400);
+    }
+
+    httpd_resp_set_hdr(req, "Set-Cookie", "sl_sid=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict");
+    return send_json(req,
+                     "{\"ok\":true,\"message\":\"密码修改成功，请重新登录\"}",
+                     HTTPD_200);
 }
 
 static esp_err_t capture_handler(httpd_req_t *req)
 {
+    if (!request_is_authenticated(req)) {
+        return send_unauthorized(req);
+    }
+
     uint8_t *jpg_buf = NULL;
     size_t jpg_len = 0;
     esp_err_t err = camera_ctrl_capture_jpeg(&jpg_buf, &jpg_len, CAPTURE_JPEG_QUALITY);
     if (err != ESP_OK) {
-        return send_json(req, "{\"ok\":false,\"message\":\"摄像头抓拍失败\"}", HTTPD_500);
+        return send_json(req,
+                         "{\"ok\":false,\"message\":\"摄像头抓拍失败\"}",
+                         HTTPD_500);
     }
 
     httpd_resp_set_type(req, "image/jpeg");
@@ -272,6 +742,10 @@ static esp_err_t capture_handler(httpd_req_t *req)
 
 static esp_err_t status_handler(httpd_req_t *req)
 {
+    if (!request_is_authenticated(req)) {
+        return send_unauthorized(req);
+    }
+
     bool ble_ok = ble_ibeacon_is_valid((uint32_t)CONFIG_SMARTLOCK_BLE_WINDOW_SEC);
     bool face_ok = face_hook_is_verified();
     const char *mode = "dual_verify";
@@ -294,6 +768,9 @@ static esp_err_t status_handler(httpd_req_t *req)
 
 static esp_err_t face_verify_handler(httpd_req_t *req)
 {
+    if (!request_is_authenticated(req)) {
+        return send_unauthorized(req);
+    }
     face_hook_set_verified(true);
     return send_json(req,
                      "{\"ok\":true,\"face_ok\":true,\"message\":\"已触发人脸验证\"}",
@@ -302,6 +779,10 @@ static esp_err_t face_verify_handler(httpd_req_t *req)
 
 static esp_err_t enroll_handler(httpd_req_t *req)
 {
+    if (!request_is_authenticated(req)) {
+        return send_unauthorized(req);
+    }
+
     char message[128] = {0};
     esp_err_t err = face_recog_enroll_once(message, sizeof(message));
     char json[256];
@@ -322,6 +803,10 @@ static esp_err_t enroll_handler(httpd_req_t *req)
 
 static esp_err_t clear_faces_handler(httpd_req_t *req)
 {
+    if (!request_is_authenticated(req)) {
+        return send_unauthorized(req);
+    }
+
     esp_err_t err = face_recog_clear_all();
     if (err == ESP_OK) {
         face_hook_clear();
@@ -338,6 +823,10 @@ static esp_err_t clear_faces_handler(httpd_req_t *req)
 
 static esp_err_t cam_tune_handler(httpd_req_t *req)
 {
+    if (!request_is_authenticated(req)) {
+        return send_unauthorized(req);
+    }
+
     char query[32];
     char preset_value[8];
     esp_err_t err = httpd_req_get_url_query_str(req, query, sizeof(query));
@@ -345,7 +834,7 @@ static esp_err_t cam_tune_handler(httpd_req_t *req)
         httpd_query_key_value(query, "p", preset_value, sizeof(preset_value)) != ESP_OK ||
         preset_value[0] < '0' || preset_value[0] > '3' || preset_value[1] != '\0') {
         return send_json(req,
-                         "{\"ok\":false,\"message\":\"preset must be 0..3\"}",
+                         "{\"ok\":false,\"message\":\"preset必须为0到3\"}",
                          HTTPD_400);
     }
 
@@ -353,7 +842,7 @@ static esp_err_t cam_tune_handler(httpd_req_t *req)
     err = camera_ctrl_apply_preset(preset);
     if (err != ESP_OK) {
         return send_json(req,
-                         "{\"ok\":false,\"message\":\"camera preset apply failed\"}",
+                         "{\"ok\":false,\"message\":\"摄像头预设应用失败\"}",
                          HTTPD_500);
     }
 
@@ -364,13 +853,17 @@ static esp_err_t cam_tune_handler(httpd_req_t *req)
 
 static esp_err_t servo_angle_handler(httpd_req_t *req)
 {
+    if (!request_is_authenticated(req)) {
+        return send_unauthorized(req);
+    }
+
     char query[32];
     char angle_value[12];
     esp_err_t err = httpd_req_get_url_query_str(req, query, sizeof(query));
     if (err != ESP_OK ||
         httpd_query_key_value(query, "a", angle_value, sizeof(angle_value)) != ESP_OK) {
         return send_json(req,
-                         "{\"ok\":false,\"message\":\"angle must be 60..270\"}",
+                         "{\"ok\":false,\"message\":\"角度必须为60到270\"}",
                          HTTPD_400);
     }
 
@@ -378,14 +871,14 @@ static esp_err_t servo_angle_handler(httpd_req_t *req)
     long angle = strtol(angle_value, &end, 10);
     if (end == angle_value || end == NULL || *end != '\0' || angle < 60 || angle > 270) {
         return send_json(req,
-                         "{\"ok\":false,\"message\":\"angle must be 60..270\"}",
+                         "{\"ok\":false,\"message\":\"角度必须为60到270\"}",
                          HTTPD_400);
     }
 
     err = servo_ctrl_set_press_angle((int)angle);
     if (err != ESP_OK) {
         return send_json(req,
-                         "{\"ok\":false,\"message\":\"failed to persist servo angle\"}",
+                         "{\"ok\":false,\"message\":\"舵机角度保存失败\"}",
                          HTTPD_500);
     }
 
@@ -396,6 +889,10 @@ static esp_err_t servo_angle_handler(httpd_req_t *req)
 
 static esp_err_t servo_test_handler(httpd_req_t *req)
 {
+    if (!request_is_authenticated(req)) {
+        return send_unauthorized(req);
+    }
+
     servo_ctrl_trigger_unlock();
     return send_json(req, "{\"ok\":true}", HTTPD_200);
 }
@@ -431,6 +928,26 @@ static esp_err_t register_uri(httpd_handle_t server, const httpd_uri_t *uri)
 
 static esp_err_t start_http_server(void)
 {
+    static const httpd_uri_t login_page_uri = {
+        .uri = "/login",
+        .method = HTTP_GET,
+        .handler = login_page_handler,
+    };
+    static const httpd_uri_t login_post_uri = {
+        .uri = "/api/login",
+        .method = HTTP_POST,
+        .handler = login_post_handler,
+    };
+    static const httpd_uri_t logout_uri = {
+        .uri = "/api/logout",
+        .method = HTTP_POST,
+        .handler = logout_handler,
+    };
+    static const httpd_uri_t change_password_uri = {
+        .uri = "/api/change_password",
+        .method = HTTP_POST,
+        .handler = change_password_handler,
+    };
     static const httpd_uri_t index_uri = {
         .uri = "/",
         .method = HTTP_GET,
@@ -489,6 +1006,10 @@ static esp_err_t start_http_server(void)
     }
 
     const httpd_uri_t *uris[] = {
+        &login_page_uri,
+        &login_post_uri,
+        &logout_uri,
+        &change_password_uri,
         &index_uri,
         &capture_uri,
         &status_uri,
@@ -508,7 +1029,7 @@ static esp_err_t start_http_server(void)
         }
     }
 
-    ESP_LOGI(TAG, "HTTP camera preview ready at http://192.168.4.1/");
+    ESP_LOGI(TAG, "HTTP admin ready at http://192.168.4.1/");
     return ESP_OK;
 }
 
@@ -525,7 +1046,13 @@ esp_err_t web_preview_start(void)
         return ESP_ERR_INVALID_ARG;
     }
 
-    esp_err_t err = esp_netif_init();
+    esp_err_t err = web_auth_init();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Web authentication initialization failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    err = esp_netif_init();
     if (err != ESP_OK) {
         return err;
     }
