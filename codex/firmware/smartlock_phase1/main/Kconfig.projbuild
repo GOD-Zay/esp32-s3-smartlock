@@ -80,10 +80,11 @@ menu "SmartLock Phase 1 Configuration"
 
     config SMARTLOCK_WIFI_AP_PASSWORD
         string "Camera preview Wi-Fi password"
-        default "12345678"
+        default "***"
         help
             WPA2-PSK password for the camera preview SoftAP. Must be 8 to 63
-            characters.
+            characters. Set the real deployment password only in the gitignored
+            local sdkconfig, never in this public configuration file.
 
     config SMARTLOCK_WEB_ADMIN_USER
         string "Web admin username"
