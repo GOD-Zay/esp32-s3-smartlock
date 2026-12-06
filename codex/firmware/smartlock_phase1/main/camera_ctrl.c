@@ -13,11 +13,15 @@
 #include "freertos/task.h"
 #include "img_converters.h"
 #include "mbedtls/base64.h"
+#include "nvs.h"
 
 #define CAMERA_FRAME_WIDTH 320
 #define CAMERA_FRAME_HEIGHT 240
 #define CAMERA_FRAME_BYTES (CAMERA_FRAME_WIDTH * CAMERA_FRAME_HEIGHT * 2)
 #define CAMERA_RGB_BYTES (CAMERA_FRAME_WIDTH * CAMERA_FRAME_HEIGHT * 3)
+
+#define CAMERA_NVS_NAMESPACE "cam_cfg"
+#define CAMERA_NVS_FLIP_KEY  "flip180"
 
 static const char *TAG = "camera_ctrl";
 static SemaphoreHandle_t s_camera_mutex;
@@ -25,6 +29,19 @@ static SemaphoreHandle_t s_jpeg_scratch_mutex;
 static SemaphoreHandle_t s_rgb_scratch_mutex;
 static uint8_t *s_jpeg_scratch;
 static uint8_t *s_rgb_scratch;
+static bool s_flip180 = true;
+
+static void load_flip180(void)
+{
+    nvs_handle_t nvs;
+    if (nvs_open(CAMERA_NVS_NAMESPACE, NVS_READONLY, &nvs) == ESP_OK) {
+        uint8_t val = 1;
+        if (nvs_get_u8(nvs, CAMERA_NVS_FLIP_KEY, &val) == ESP_OK) {
+            s_flip180 = (val != 0);
+        }
+        nvs_close(nvs);
+    }
+}
 
 static inline uint8_t clamp_rgb_component(int value)
 {
@@ -183,6 +200,7 @@ esp_err_t camera_ctrl_init(void)
         return err;
     }
 
+    load_flip180();
     sensor_t *s = esp_camera_sensor_get();
     if (s != NULL) {
         s->set_whitebal(s, 1);
@@ -199,11 +217,51 @@ esp_err_t camera_ctrl_init(void)
         s->set_lenc(s, 1);
         s->set_contrast(s, 0);
         s->set_saturation(s, 0);
+        s->set_vflip(s, s_flip180 ? 1 : 0);
+        s->set_hmirror(s, s_flip180 ? 1 : 0);
         s->set_reg(s, 0x0113, 0x20, 0x20);
-        ESP_LOGI(TAG, "OV2640 YUV422 QVGA fallback ready! PID=0x%04x VER=0x%02x", s->id.PID,
-                 s->id.VER);
+        ESP_LOGI(TAG, "OV2640 YUV422 QVGA ready! PID=0x%04x VER=0x%02x flip180=%d", s->id.PID,
+                 s->id.VER, s_flip180 ? 1 : 0);
     }
     return ESP_OK;
+}
+
+esp_err_t camera_ctrl_set_flip180(bool enable)
+{
+    if (s_camera_mutex == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (xSemaphoreTake(s_camera_mutex, portMAX_DELAY) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+
+    sensor_t *s = esp_camera_sensor_get();
+    int res = 0;
+    if (s != NULL) {
+        res |= s->set_vflip(s, enable ? 1 : 0);
+        res |= s->set_hmirror(s, enable ? 1 : 0);
+    }
+    xSemaphoreGive(s_camera_mutex);
+
+    if (res != 0) {
+        return ESP_FAIL;
+    }
+
+    s_flip180 = enable;
+    nvs_handle_t nvs;
+    if (nvs_open(CAMERA_NVS_NAMESPACE, NVS_READWRITE, &nvs) == ESP_OK) {
+        nvs_set_u8(nvs, CAMERA_NVS_FLIP_KEY, enable ? 1 : 0);
+        nvs_commit(nvs);
+        nvs_close(nvs);
+    }
+    ESP_LOGI(TAG, "Camera 180-deg flip set to %d", enable ? 1 : 0);
+    return ESP_OK;
+}
+
+bool camera_ctrl_get_flip180(void)
+{
+    return s_flip180;
 }
 
 esp_err_t camera_ctrl_apply_preset(int preset)

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include "esp_err.h"
@@ -19,6 +20,16 @@ esp_err_t camera_ctrl_init(void);
  * @param[in] preset Preset index from 0 to 3
  */
 esp_err_t camera_ctrl_apply_preset(int preset);
+
+/**
+ * @brief Enable or disable hardware 180-degree image flip (vflip + hmirror) and persist to NVS.
+ */
+esp_err_t camera_ctrl_set_flip180(bool enable);
+
+/**
+ * @brief Return whether hardware 180-degree image flip is currently enabled.
+ */
+bool camera_ctrl_get_flip180(void);
 
 /**
  * @brief Capture one YUV422 frame and convert it to JPEG.

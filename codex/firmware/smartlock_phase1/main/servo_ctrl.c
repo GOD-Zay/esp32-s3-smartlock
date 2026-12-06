@@ -91,6 +91,15 @@ static uint32_t angle_to_duty(int angle)
     return (pulse_us * max_duty) / SERVO_PERIOD_US;
 }
 
+static esp_err_t servo_ctrl_release(void)
+{
+    esp_err_t err = ledc_set_duty(SERVO_LEDC_MODE, SERVO_LEDC_CHANNEL, 0);
+    if (err != ESP_OK) {
+        return err;
+    }
+    return ledc_update_duty(SERVO_LEDC_MODE, SERVO_LEDC_CHANNEL);
+}
+
 esp_err_t servo_ctrl_init(void)
 {
     load_press_angle();
@@ -113,7 +122,7 @@ esp_err_t servo_ctrl_init(void)
         .channel = SERVO_LEDC_CHANNEL,
         .intr_type = LEDC_INTR_DISABLE,
         .timer_sel = SERVO_LEDC_TIMER,
-        .duty = angle_to_duty(CONFIG_SMARTLOCK_SERVO_STANDBY_ANGLE),
+        .duty = 0,
         .hpoint = 0,
     };
     err = ledc_channel_config(&ch_cfg);
@@ -121,7 +130,7 @@ esp_err_t servo_ctrl_init(void)
         return err;
     }
 
-    ESP_LOGI(TAG, "Servo initialized on GPIO%d (max=%d deg, standby=%d deg, unlock=%d deg)",
+    ESP_LOGI(TAG, "Servo initialized on GPIO%d (idle PWM released; max=%d deg, standby=%d deg, unlock=%d deg)",
              CONFIG_SMARTLOCK_SERVO_GPIO,
              CONFIG_SMARTLOCK_SERVO_MAX_ANGLE,
              CONFIG_SMARTLOCK_SERVO_STANDBY_ANGLE,
@@ -177,4 +186,8 @@ void servo_ctrl_trigger_unlock(void)
     ESP_LOGI(TAG, "UNLOCK ACTION: returning to standby (%d deg)",
              CONFIG_SMARTLOCK_SERVO_STANDBY_ANGLE);
     ESP_ERROR_CHECK(servo_ctrl_set_angle(CONFIG_SMARTLOCK_SERVO_STANDBY_ANGLE));
+    vTaskDelay(pdMS_TO_TICKS(700));
+
+    ESP_ERROR_CHECK(servo_ctrl_release());
+    ESP_LOGI(TAG, "UNLOCK ACTION: PWM released (idle silent mode)");
 }

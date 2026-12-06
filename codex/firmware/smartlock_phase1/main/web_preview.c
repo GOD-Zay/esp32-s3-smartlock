@@ -40,6 +40,7 @@ static httpd_handle_t s_http_server;
 static httpd_handle_t s_stream_server;
 static bool s_started;
 static int s_ap_client_count;
+static volatile bool s_stream_active;
 static portMUX_TYPE s_ap_client_lock = portMUX_INITIALIZER_UNLOCKED;
 
 static const char LOGIN_HTML[] =
@@ -199,6 +200,8 @@ static const char INDEX_HTML[] =
     "<button data-preset=\"1\">极慢抗干扰</button>"
     "<button data-preset=\"2\">提亮 4X</button>"
     "<button data-preset=\"3\">较快帧率</button></section>"
+    "<section class=\"toolbar\" style=\"grid-template-columns:1fr;margin-top:0\">"
+    "<button id=\"camFlip\">画面翻转 180°：读取中</button></section>"
     "<section class=\"metrics\">"
     "<div class=\"metric\"><span>BLE iBeacon</span><strong id=\"ble\">--</strong></div>"
     "<div class=\"metric\"><span>人脸验证</span><strong id=\"face\">--</strong></div>"
@@ -272,7 +275,11 @@ static const char INDEX_HTML[] =
     "$('blePairState').textContent=data.ble_pairing?'配对广播中（去手机设置-蓝牙连接）':'未开启';"
     "const rssi=Number(data.ble_rssi_thr);if(!Number.isNaN(rssi)){$('bleRssiThr').textContent=String(rssi);"
     "document.querySelectorAll('[data-ble-rssi]').forEach(item=>item.classList.toggle("
-    "'active',Number(item.dataset.bleRssi)===rssi))}}catch(_){"
+    "'active',Number(item.dataset.bleRssi)===rssi))}"
+    "if(typeof data.cam_flip180==='boolean'){const fb=$('camFlip');"
+    "fb.dataset.flip=data.cam_flip180?'1':'0';"
+    "fb.textContent=data.cam_flip180?'画面翻转 180°：已开启（倒装模式）':'画面翻转 180°：未开启（正装模式）';"
+    "fb.classList.toggle('active',data.cam_flip180)}}catch(_){"
     "setState('ble',false,'已匹配','离线');setState('face',false,'已通过','离线')}}"
     "function nextFrame(){if(previewPaused)return;const request=++frameRequest,image=$('live');"
     "image.onload=()=>{if(request!==frameRequest)return;$('cameraState').textContent='实时'};"
@@ -342,6 +349,10 @@ static const char INDEX_HTML[] =
     "postAction('/api/ble_clear','已清空所有绑定手机')});"
     "document.querySelectorAll('[data-ble-rssi]').forEach(button=>"
     "button.addEventListener('click',()=>setBleRssi(button)));"
+    "$('camFlip').addEventListener('click',async()=>{const fb=$('camFlip');"
+    "const next=fb.dataset.flip==='1'?'0':'1';fb.disabled=true;try{"
+    "await postAction('/api/cam_flip?f='+next,next==='1'?'已开启画面 180° 翻转':'已关闭画面翻转')"
+    "}finally{fb.disabled=false}});"
     "$('servoTest').addEventListener('click',testServo);"
     "$('closeSnapshot').addEventListener('click',()=>{$('snapshotPanel').hidden=true});"
     "$('passwordForm').addEventListener('submit',async event=>{event.preventDefault();"
@@ -817,7 +828,14 @@ static esp_err_t stream_handler(httpd_req_t *req)
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
 
     char part_buf[128];
-    while (web_preview_has_client()) {
+    s_stream_active = true;
+    while (true) {
+        portENTER_CRITICAL(&s_ap_client_lock);
+        bool has_sta = (s_ap_client_count > 0);
+        portEXIT_CRITICAL(&s_ap_client_lock);
+        if (!has_sta) {
+            break;
+        }
         uint8_t *jpg_buf = NULL;
         size_t jpg_len = 0;
         err = camera_ctrl_capture_jpeg(&jpg_buf, &jpg_len, STREAM_JPEG_QUALITY);
@@ -837,6 +855,7 @@ static esp_err_t stream_handler(httpd_req_t *req)
         }
         vTaskDelay(pdMS_TO_TICKS(10));
     }
+    s_stream_active = false;
 
     return err;
 }
@@ -855,10 +874,11 @@ static esp_err_t status_handler(httpd_req_t *req)
     mode = "phase1_test";
 #endif
 
-    char json[256];
+    char json[288];
     snprintf(json, sizeof(json),
              "{\"ble_ok\":%s,\"face_ok\":%s,\"enrolled\":%d,\"mode\":\"%s\","
-             "\"servo_angle\":%d,\"ble_bonded\":%d,\"ble_pairing\":%s,\"ble_rssi_thr\":%d}",
+             "\"servo_angle\":%d,\"ble_bonded\":%d,\"ble_pairing\":%s,\"ble_rssi_thr\":%d,"
+             "\"cam_flip180\":%s}",
              ble_ok ? "true" : "false",
              face_ok ? "true" : "false",
              face_recog_enrolled_count(),
@@ -866,7 +886,8 @@ static esp_err_t status_handler(httpd_req_t *req)
              servo_ctrl_get_press_angle(),
              ble_ibeacon_get_bonded_count(),
              ble_ibeacon_is_pairing() ? "true" : "false",
-             (int)ble_ibeacon_get_rssi_threshold());
+             (int)ble_ibeacon_get_rssi_threshold(),
+             camera_ctrl_get_flip180() ? "true" : "false");
     return send_json(req, json, HTTPD_200);
 }
 
@@ -1071,6 +1092,36 @@ static esp_err_t ble_rssi_handler(httpd_req_t *req)
     return send_json(req, json, HTTPD_200);
 }
 
+static esp_err_t cam_flip_handler(httpd_req_t *req)
+{
+    if (!request_is_authenticated(req)) {
+        return send_unauthorized(req);
+    }
+
+    char query[32];
+    char flip_value[8];
+    esp_err_t err = httpd_req_get_url_query_str(req, query, sizeof(query));
+    if (err != ESP_OK ||
+        httpd_query_key_value(query, "f", flip_value, sizeof(flip_value)) != ESP_OK ||
+        (flip_value[0] != '0' && flip_value[0] != '1') || flip_value[1] != '\0') {
+        return send_json(req,
+                         "{\"ok\":false,\"message\":\"参数必须为0或1\"}",
+                         HTTPD_400);
+    }
+
+    bool enable = (flip_value[0] == '1');
+    err = camera_ctrl_set_flip180(enable);
+    if (err != ESP_OK) {
+        return send_json(req,
+                         "{\"ok\":false,\"message\":\"设置画面翻转失败\"}",
+                         HTTPD_500);
+    }
+    return send_json(req,
+                     enable ? "{\"ok\":true,\"cam_flip180\":true,\"message\":\"已开启180°倒装翻正\"}"
+                            : "{\"ok\":true,\"cam_flip180\":false,\"message\":\"已切换为正装画面\"}",
+                     HTTPD_200);
+}
+
 static void wifi_event_handler(void *arg, esp_event_base_t event_base,
                                int32_t event_id, void *event_data)
 {
@@ -1084,13 +1135,8 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         const wifi_event_ap_staconnected_t *event =
             (const wifi_event_ap_staconnected_t *)event_data;
         portENTER_CRITICAL(&s_ap_client_lock);
-        bool first_client = (s_ap_client_count == 0);
         s_ap_client_count++;
         portEXIT_CRITICAL(&s_ap_client_lock);
-        if (first_client) {
-            /* Give 100% 2.4GHz RF bandwidth to SoftAP admin UI while connected */
-            ble_ibeacon_set_enabled(false);
-        }
         ESP_LOGI(TAG, "Station connected: " MACSTR, MAC2STR(event->mac));
     } else if (event_id == WIFI_EVENT_AP_STADISCONNECTED) {
         const wifi_event_ap_stadisconnected_t *event =
@@ -1099,29 +1145,18 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         if (s_ap_client_count > 0) {
             s_ap_client_count--;
         }
-        bool no_clients = (s_ap_client_count == 0);
         portEXIT_CRITICAL(&s_ap_client_lock);
-        if (no_clients) {
-            ble_ibeacon_set_enabled(true);
-        }
         ESP_LOGI(TAG, "Station disconnected: " MACSTR, MAC2STR(event->mac));
     } else if (event_id == WIFI_EVENT_AP_STOP) {
         portENTER_CRITICAL(&s_ap_client_lock);
-        bool had_clients = (s_ap_client_count > 0);
         s_ap_client_count = 0;
         portEXIT_CRITICAL(&s_ap_client_lock);
-        if (had_clients) {
-            ble_ibeacon_set_enabled(true);
-        }
     }
 }
 
 bool web_preview_has_client(void)
 {
-    portENTER_CRITICAL(&s_ap_client_lock);
-    bool has_client = s_ap_client_count > 0;
-    portEXIT_CRITICAL(&s_ap_client_lock);
-    return has_client;
+    return s_stream_active;
 }
 
 static esp_err_t register_uri(httpd_handle_t server, const httpd_uri_t *uri)
@@ -1215,6 +1250,11 @@ static esp_err_t start_http_server(void)
         .method = HTTP_POST,
         .handler = ble_rssi_handler,
     };
+    static const httpd_uri_t cam_flip_uri = {
+        .uri = "/api/cam_flip",
+        .method = HTTP_POST,
+        .handler = cam_flip_handler,
+    };
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = 80;
@@ -1247,6 +1287,7 @@ static esp_err_t start_http_server(void)
         &ble_pair_uri,
         &ble_clear_uri,
         &ble_rssi_uri,
+        &cam_flip_uri,
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
         err = register_uri(s_http_server, uris[i]);
