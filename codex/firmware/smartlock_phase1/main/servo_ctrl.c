@@ -19,7 +19,7 @@ static const char *TAG = "servo_ctrl";
 #define SERVO_PERIOD_US      20000
 #define SERVO_MIN_PULSE_US   500
 #define SERVO_MAX_PULSE_US   2500
-#define SERVO_PRESS_MIN_ANGLE 60
+#define SERVO_PRESS_MIN_ANGLE 30
 #define SERVO_NVS_NAMESPACE   "servo_cfg"
 #define SERVO_NVS_PRESS_KEY   "press_deg"
 

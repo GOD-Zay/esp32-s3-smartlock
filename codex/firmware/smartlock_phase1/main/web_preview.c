@@ -214,14 +214,23 @@ static const char INDEX_HTML[] =
     "<button id=\"enroll\">人脸录入</button>"
     "<button class=\"danger\" id=\"clear\">清空人脸</button>"
     "</div></section>"
-    "<section class=\"panel\"><h2>舵机角度</h2>"
+    "<section class=\"panel\"><h2>舵机角度（30&deg;~270&deg; 精调）</h2>"
     "<div class=\"servo-value\"><span>当前开锁角度</span>"
     "<strong><span id=\"servoAngle\">--</span>&deg;</strong></div>"
+    "<div style=\"display:flex;align-items:center;gap:8px;margin-bottom:10px\">"
+    "<input id=\"servoRange\" type=\"range\" min=\"30\" max=\"270\" step=\"5\" value=\"120\" "
+    "style=\"flex:1;accent-color:var(--accent)\">"
+    "<button class=\"primary\" id=\"servoSave\" style=\"min-height:36px;padding:6px 12px\">保存</button></div>"
+    "<div class=\"servo-actions\" style=\"margin-bottom:8px\">"
+    "<button data-servo-angle=\"80\">80&deg;</button>"
+    "<button data-servo-angle=\"100\">100&deg;</button>"
+    "<button data-servo-angle=\"120\">120&deg;</button>"
+    "<button data-servo-angle=\"140\">140&deg;</button></div>"
     "<div class=\"servo-actions\">"
+    "<button data-servo-angle=\"160\">160&deg;</button>"
+    "<button data-servo-angle=\"180\">180&deg;</button>"
     "<button data-servo-angle=\"200\">200&deg;</button>"
-    "<button data-servo-angle=\"230\">230&deg;</button>"
-    "<button data-servo-angle=\"260\">260&deg;</button>"
-    "<button id=\"servoTest\">测试舵机</button>"
+    "<button class=\"warm\" id=\"servoTest\">测试舵机</button>"
     "</div></section></div>"
     "<section class=\"panel security\"><h2>蓝牙近场配对（手机免插电脑）</h2>"
     "<div class=\"servo-value\"><span>已绑定手机 <strong id=\"bleBonded\">--</strong> 台 · "
@@ -269,6 +278,7 @@ static const char INDEX_HTML[] =
     "setState('face',data.face_ok,'已通过','未通过');$('enrolled').textContent=String(data.enrolled);"
     "$('mode').textContent='模式 '+(data.mode||'--');"
     "const angle=Number(data.servo_angle);$('servoAngle').textContent=String(angle);"
+    "if($('servoRange')&&document.activeElement!==$('servoRange'))$('servoRange').value=String(angle);"
     "document.querySelectorAll('[data-servo-angle]').forEach(item=>item.classList.toggle("
     "'active',Number(item.dataset.servoAngle)===angle));"
     "if(typeof data.ble_bonded==='number')$('bleBonded').textContent=String(data.ble_bonded);"
@@ -310,15 +320,17 @@ static const char INDEX_HTML[] =
     "buttons.forEach(item=>item.classList.toggle('active',item===button));"
     "toast(button.textContent+' 已切换')}catch(error){toast(error.message||'切换失败',true)}"
     "finally{buttons.forEach(item=>item.disabled=false)}}"
-    "async function setServoAngle(button){const buttons=document.querySelectorAll('[data-servo-angle]');"
+    "async function applyServoAngleValue(val){const buttons=document.querySelectorAll('[data-servo-angle],#servoSave');"
     "buttons.forEach(item=>item.disabled=true);try{const {response,data}=await requestJson("
-    "'/api/servo_angle?a='+button.dataset.servoAngle,{method:'POST'});"
+    "'/api/servo_angle?a='+val,{method:'POST'});"
     "if(!response.ok||data.ok===false)throw new Error(data.message||'角度设置失败');"
-    "$('servoAngle').textContent=String(data.angle);"
-    "buttons.forEach(item=>item.classList.toggle('active',item===button));"
+    "$('servoAngle').textContent=String(data.angle);$('servoRange').value=String(data.angle);"
+    "document.querySelectorAll('[data-servo-angle]').forEach(item=>item.classList.toggle("
+    "'active',Number(item.dataset.servoAngle)===Number(data.angle)));"
     "toast('角度已设为 '+data.angle+'°')}catch(error){"
     "toast(error.message||'角度设置失败',true)}"
     "finally{buttons.forEach(item=>item.disabled=false)}}"
+    "function setServoAngle(button){applyServoAngleValue(button.dataset.servoAngle)}"
     "async function testServo(){const buttons=document.querySelectorAll("
     "'[data-servo-angle],#servoTest');buttons.forEach(item=>item.disabled=true);try{"
     "const {response,data}=await requestJson('/api/servo_test',{method:'POST'});"
@@ -353,6 +365,8 @@ static const char INDEX_HTML[] =
     "const next=fb.dataset.flip==='1'?'0':'1';fb.disabled=true;try{"
     "await postAction('/api/cam_flip?f='+next,next==='1'?'已开启画面 180° 翻转':'已关闭画面翻转')"
     "}finally{fb.disabled=false}});"
+    "$('servoRange').addEventListener('input',()=>{$('servoAngle').textContent=$('servoRange').value});"
+    "$('servoSave').addEventListener('click',()=>applyServoAngleValue($('servoRange').value));"
     "$('servoTest').addEventListener('click',testServo);"
     "$('closeSnapshot').addEventListener('click',()=>{$('snapshotPanel').hidden=true});"
     "$('passwordForm').addEventListener('submit',async event=>{event.preventDefault();"
@@ -988,15 +1002,15 @@ static esp_err_t servo_angle_handler(httpd_req_t *req)
     if (err != ESP_OK ||
         httpd_query_key_value(query, "a", angle_value, sizeof(angle_value)) != ESP_OK) {
         return send_json(req,
-                         "{\"ok\":false,\"message\":\"角度必须为60到270\"}",
+                         "{\"ok\":false,\"message\":\"角度必须为30到270\"}",
                          HTTPD_400);
     }
 
     char *end = NULL;
     long angle = strtol(angle_value, &end, 10);
-    if (end == angle_value || end == NULL || *end != '\0' || angle < 60 || angle > 270) {
+    if (end == angle_value || end == NULL || *end != '\0' || angle < 30 || angle > 270) {
         return send_json(req,
-                         "{\"ok\":false,\"message\":\"角度必须为60到270\"}",
+                         "{\"ok\":false,\"message\":\"角度必须为30到270\"}",
                          HTTPD_400);
     }
 
