@@ -22,7 +22,7 @@ menu "SmartLock Phase 1 Configuration"
 
     config SMARTLOCK_SERVO_PRESS_ANGLE
         int "Servo Unlock/Pull Angle (degrees)"
-        default 180
+        default 260
         range 0 270
         help
             For bottom pull-wire setup with Ø20mm 25T round disc, ~180 deg pulls ~31mm (adjust by test).

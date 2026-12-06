@@ -17,6 +17,16 @@ esp_err_t servo_ctrl_init(void);
 esp_err_t servo_ctrl_set_angle(int angle);
 
 /**
+ * @brief Persist the door-unlock press angle (clamped to 60..CONFIG_SMARTLOCK_SERVO_MAX_ANGLE).
+ */
+esp_err_t servo_ctrl_set_press_angle(int angle_deg);
+
+/**
+ * @brief Get the persisted door-unlock press angle.
+ */
+int servo_ctrl_get_press_angle(void);
+
+/**
  * @brief Execute one door-unlock stroke: press angle -> hold -> standby angle.
  */
 void servo_ctrl_trigger_unlock(void);

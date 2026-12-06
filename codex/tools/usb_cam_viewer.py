@@ -94,6 +94,15 @@ padding:13px 14px;border-bottom:1px solid var(--line)}
 font-weight:650;letter-spacing:0;white-space:nowrap}
 .badge.online{background:#e4f4ed;color:#17745b}
 .controls{padding:12px;display:grid;gap:9px}
+.servo-current{display:flex;align-items:center;justify-content:space-between;gap:12px;
+padding:11px 13px;border-bottom:1px solid var(--line);font-size:12px;color:var(--muted)}
+.servo-current strong{font-size:19px;line-height:1;color:var(--accent-dark);
+font-variant-numeric:tabular-nums}
+.servo-presets{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:7px;padding:11px}
+.servo-presets button{min-height:44px;padding:7px 5px;text-align:center;font-size:12px;
+line-height:1.2;white-space:normal}
+.servo-presets button.active{background:#e4f4ed;border-color:var(--accent);color:var(--accent-dark)}
+.servo-presets button.servo-test{border-color:#e1b78f;color:var(--amber)}
 .ble-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1px;
 background:var(--line);border-bottom:1px solid var(--line)}
 .ble-metric{background:#fff;padding:11px 13px;min-width:0}
@@ -138,6 +147,7 @@ main{grid-template-columns:1fr;padding:14px 12px 24px}.side{grid-template-column
 main{padding:10px 9px 20px;gap:10px}.side{grid-template-columns:1fr;gap:10px}
 .camera-panel,.panel{border-radius:7px}.controls{padding:10px}.logs{height:220px}
 .threshold-grid{grid-template-columns:1fr}.ble-actions{padding:10px}
+.servo-presets{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
 </style>
 </head>
@@ -176,6 +186,18 @@ main{padding:10px 9px 20px;gap:10px}.side{grid-template-columns:1fr;gap:10px}
         <button data-endpoint="/api/rf_on">Enable Wi-Fi / BLE</button>
       </div>
     </section>
+    <section class="panel">
+      <div class="panel-head"><span class="panel-title">Servo angle</span>
+        <span class="badge">DS3218 PRO</span></div>
+      <div class="servo-current"><span>&#x5F53;&#x524D;&#x89D2;&#x5EA6;</span>
+        <strong><span id="servoAngleCurrent">--</span>&deg;</strong></div>
+      <div class="servo-presets">
+        <button data-servo-angle="200">200&deg;</button>
+        <button data-servo-angle="230">230&deg;</button>
+        <button data-servo-angle="260">260&deg;</button>
+        <button class="servo-test" id="servoTest">&#x6D4B;&#x8BD5;&#x8235;&#x673A;</button>
+      </div>
+    </section>
     <section class="panel ble-panel">
       <div class="panel-head"><span class="panel-title">蓝牙无感验证 (IRK)</span>
         <span class="badge" id="bleBadge">等待状态</span></div>
@@ -210,6 +232,7 @@ const live=document.getElementById('live');
 const logs=document.getElementById('logs');
 const toast=document.getElementById('toast');
 const thresholdButtons=[...document.querySelectorAll('button[data-threshold]')];
+const servoButtons=[...document.querySelectorAll('button[data-servo-angle]')];
 let toastTimer=0;
 
 function showToast(message,isError=false){
@@ -292,8 +315,14 @@ function updateBleStatus(data){
   const bonded=Number(data.bonded??0);
   const rssi=Number(data.rssi??-127);
   const threshold=Number(data.threshold??-58);
+  const servoAngle=Number(data.servo_angle);
   const verified=Boolean(data.ble_ok);
   const pairing=Boolean(data.pairing);
+  document.getElementById('servoAngleCurrent').textContent=Number.isFinite(servoAngle)
+    ? String(servoAngle) : '--';
+  servoButtons.forEach(button=>{
+    button.classList.toggle('active',Number(button.dataset.servoAngle)===servoAngle);
+  });
   document.getElementById('bleBonded').textContent=String(bonded);
   document.getElementById('bleRssi').textContent=rssi<=-126?'-- dBm':rssi+' dBm';
   document.getElementById('bleThreshold').textContent=threshold+' dBm';
@@ -314,6 +343,7 @@ async function refreshBleStatus(){
     if(!response.ok)throw new Error('BLE status unavailable');
     updateBleStatus(await response.json());
   }catch(_){
+    document.getElementById('servoAngleCurrent').textContent='--';
     document.getElementById('bleBonded').textContent='--';
     document.getElementById('bleRssi').textContent='-- dBm';
     document.getElementById('bleThreshold').textContent='-- dBm';
@@ -347,6 +377,50 @@ async function setBleThreshold(button){
 thresholdButtons.forEach(button=>{
   button.addEventListener('click',()=>setBleThreshold(button));
 });
+
+async function setServoAngle(button){
+  servoButtons.forEach(item=>{item.disabled=true});
+  try{
+    const value=Number(button.dataset.servoAngle);
+    const response=await fetch('/api/servo_angle?a='+value,{method:'POST',cache:'no-store'});
+    const data=await response.json();
+    if(!response.ok||data.ok===false){
+      throw new Error(data.message||'Servo angle update failed');
+    }
+    document.getElementById('servoAngleCurrent').textContent=String(data.angle);
+    servoButtons.forEach(item=>item.classList.toggle('active',item===button));
+    showToast('Servo angle set to '+data.angle+' deg');
+    refreshLogs();
+  }catch(error){
+    showToast(error.message||'Servo angle update failed',true);
+  }finally{
+    servoButtons.forEach(item=>{item.disabled=false});
+    button.blur();
+  }
+}
+
+async function testServo(){
+  const buttons=[...servoButtons,document.getElementById('servoTest')];
+  buttons.forEach(item=>{item.disabled=true});
+  try{
+    const response=await fetch('/api/servo_test',{method:'POST',cache:'no-store'});
+    const data=await response.json();
+    if(!response.ok||data.ok===false){
+      throw new Error(data.message||'Servo test failed');
+    }
+    showToast('Servo test completed');
+    refreshLogs();
+  }catch(error){
+    showToast(error.message||'Servo test failed',true);
+  }finally{
+    buttons.forEach(item=>{item.disabled=false});
+  }
+}
+
+servoButtons.forEach(button=>{
+  button.addEventListener('click',()=>setServoAngle(button));
+});
+document.getElementById('servoTest').addEventListener('click',testServo);
 
 live.addEventListener('error',()=>{
   setTimeout(()=>{live.src='/stream?t='+Date.now()},1500);
@@ -812,6 +886,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
             "/api/rf_on": ("RF_ON", 15.0),
             "/api/ble_pair": ("BLE_PAIR", 5.0),
             "/api/ble_clear": ("BLE_CLEAR", 5.0),
+            "/api/servo_test": ("SERVO_TEST", 5.0),
         }
         if path == "/api/ble_rssi":
             value = parse_qs(urlparse(self.path).query).get("v", [""])[0]
@@ -826,6 +901,21 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 )
                 return
             self._run_command(f"BLE_RSSI {threshold}", 4.0)
+            return
+
+        if path == "/api/servo_angle":
+            value = parse_qs(urlparse(self.path).query).get("a", [""])[0]
+            try:
+                angle = int(value)
+            except ValueError:
+                self._send_json(400, {"ok": False, "message": "a must be an integer"})
+                return
+            if angle < 60 or angle > 270:
+                self._send_json(
+                    400, {"ok": False, "message": "angle must be 60..270"}
+                )
+                return
+            self._run_command(f"SERVO_ANGLE {angle}", 4.0)
             return
 
         command_info = commands.get(path)
@@ -900,7 +990,14 @@ class ViewerHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args: object) -> None:
         path = self.path.split("?", 1)[0]
-        if path in {"/stream", "/api/logs", "/api/status", "/api/ble_status"}:
+        if path in {
+            "/stream",
+            "/api/logs",
+            "/api/status",
+            "/api/ble_status",
+            "/api/servo_angle",
+            "/api/servo_test",
+        }:
             return
         super().log_message(format, *args)
 

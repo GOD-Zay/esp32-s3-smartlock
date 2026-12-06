@@ -17,6 +17,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "sdkconfig.h"
+#include "servo_ctrl.h"
 
 static const char *TAG = "usb_preview";
 
@@ -173,7 +174,7 @@ static void emit_state_result(bool ok, const char *state_key, bool state_value, 
 static void emit_ble_status_result(bool ok, const char *message)
 {
     char escaped[128];
-    char json[384];
+    char json[448];
     int8_t rssi = ble_ibeacon_get_last_rssi();
     int8_t threshold = ble_ibeacon_get_rssi_threshold();
     bool ble_ok = ble_ibeacon_is_valid((uint32_t)CONFIG_SMARTLOCK_BLE_WINDOW_SEC);
@@ -181,13 +182,27 @@ static void emit_ble_status_result(bool ok, const char *message)
     json_escape(message, escaped, sizeof(escaped));
     snprintf(json, sizeof(json),
              "{\"ok\":%s,\"bonded\":%d,\"rssi\":%d,\"threshold\":%d,"
-             "\"ble_ok\":%s,\"pairing\":%s,\"message\":\"%s\"}",
+             "\"ble_ok\":%s,\"pairing\":%s,\"servo_angle\":%d,\"message\":\"%s\"}",
              ok ? "true" : "false",
              ble_ibeacon_get_bonded_count(),
              rssi,
              threshold,
              ble_ok ? "true" : "false",
              ble_ibeacon_is_pairing() ? "true" : "false",
+             servo_ctrl_get_press_angle(),
+             escaped);
+    emit_result(json);
+}
+
+static void emit_servo_status_result(bool ok, const char *message)
+{
+    char escaped[128];
+    char json[256];
+    json_escape(message, escaped, sizeof(escaped));
+    snprintf(json, sizeof(json),
+             "{\"ok\":%s,\"servo_angle\":%d,\"message\":\"%s\"}",
+             ok ? "true" : "false",
+             servo_ctrl_get_press_angle(),
              escaped);
     emit_result(json);
 }
@@ -287,6 +302,23 @@ static void handle_command(const char *command)
                                err == ESP_OK ?
                                "BLE RSSI threshold updated" :
                                "RSSI threshold must be -85..-35 dBm");
+    } else if (strncmp(command, "SERVO_ANGLE ", 12) == 0) {
+        char *end = NULL;
+        long value = strtol(command + 12, &end, 10);
+        esp_err_t err = ESP_ERR_INVALID_ARG;
+        if (end != command + 12 && end != NULL && *end == '\0' &&
+            value >= 60 && value <= 270) {
+            err = servo_ctrl_set_press_angle((int)value);
+        }
+        emit_servo_status_result(err == ESP_OK,
+                                 err == ESP_OK ?
+                                 "Servo angle updated" :
+                                 "Servo angle must be 60..270");
+    } else if (strcmp(command, "SERVO_TEST") == 0) {
+        servo_ctrl_trigger_unlock();
+        emit_servo_status_result(true, "Servo test complete");
+    } else if (strcmp(command, "SERVO_STATUS") == 0) {
+        emit_servo_status_result(true, "Servo status");
     } else if (strcmp(command, "BLE_STATUS") == 0) {
         emit_ble_status_result(true, "BLE status");
     } else {

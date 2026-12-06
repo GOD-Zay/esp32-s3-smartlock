@@ -21,6 +21,7 @@
 #include "freertos/portmacro.h"
 #include "freertos/task.h"
 #include "sdkconfig.h"
+#include "servo_ctrl.h"
 
 static const char *TAG = "web_preview";
 
@@ -66,6 +67,18 @@ static const char INDEX_HTML[] =
     ".metric strong{display:block;font-size:17px;line-height:1.2;color:#53635f;white-space:nowrap}"
     ".metric strong.ok{color:var(--ok)}"
     ".metric strong.warn{color:var(--danger)}"
+    ".servo-panel{margin-top:14px;background:var(--panel);border:1px solid var(--line);"
+    "border-radius:8px;overflow:hidden}"
+    ".servo-head{display:flex;align-items:center;justify-content:space-between;gap:12px;"
+    "padding:11px 13px;border-bottom:1px solid var(--line);font-size:13px}"
+    ".servo-head span{color:var(--muted)}"
+    ".servo-head strong{font-size:19px;line-height:1;color:var(--accent-dark);"
+    "font-variant-numeric:tabular-nums}"
+    ".servo-actions{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:7px;padding:10px}"
+    ".servo-actions button{min-height:42px;padding:7px 8px;text-align:center;font-size:12px;"
+    "line-height:1.2;white-space:normal}"
+    ".servo-actions button.active{background:#dcece7;border-color:var(--accent);color:var(--accent-dark)}"
+    ".servo-actions button.servo-test{border-color:#e7b38f;color:#9a4712}"
     ".controls{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}"
     ".tune{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:7px;margin-top:10px}"
     ".tune button{min-height:38px;padding:7px 8px;border-color:#c9d5d0;font-size:12px;"
@@ -98,6 +111,7 @@ static const char INDEX_HTML[] =
     ".header-inner{padding:15px 16px}.brand h1{font-size:17px}main{padding-top:14px}"
     ".metrics{gap:7px}.metric{padding:11px 10px}.metric strong{font-size:15px}"
     ".tune{grid-template-columns:repeat(2,minmax(0,1fr))}"
+    ".servo-actions{grid-template-columns:repeat(2,minmax(0,1fr))}"
     ".controls{grid-template-columns:1fr}button.primary{grid-column:auto}"
     "}"
     "</style>"
@@ -128,6 +142,16 @@ static const char INDEX_HTML[] =
     "<button id=\"enroll\">人脸录入</button>"
     "<button class=\"danger\" id=\"clear\">清空人脸</button>"
     "</section>"
+    "<section class=\"servo-panel\" aria-label=\"Servo angle tuning\">"
+    "<div class=\"servo-head\"><span>&#x5F53;&#x524D;&#x8235;&#x673A;&#x89D2;&#x5EA6;</span>"
+    "<strong><span id=\"servoAngle\">--</span>&deg;</strong></div>"
+    "<div class=\"servo-actions\">"
+    "<button data-servo-angle=\"200\">200&deg;</button>"
+    "<button data-servo-angle=\"230\">230&deg;</button>"
+    "<button data-servo-angle=\"260\">260&deg;</button>"
+    "<button class=\"servo-test\" id=\"servoTest\">"
+    "&#x6D4B;&#x8BD5;&#x8235;&#x673A;&#x62C9;&#x52A8;</button>"
+    "</div></section>"
     "<section class=\"snapshot\" id=\"snapshotPanel\" hidden>"
     "<div class=\"snapshot-head\"><span>最近抓拍</span>"
     "<button class=\"link-button\" id=\"closeSnapshot\">关闭</button></div>"
@@ -176,6 +200,26 @@ static const char INDEX_HTML[] =
     "buttons.forEach(item=>item.classList.toggle('active',item===button));"
     "toast(button.textContent+' 已切换')}catch(error){toast(error.message||'切换失败',true)}"
     "finally{buttons.forEach(item=>item.disabled=false)}}"
+    "async function refreshServoAngle(){try{const {response,data}=await requestJson('/status');"
+    "if(!response.ok)return;const angle=Number(data.servo_angle);$('servoAngle').textContent=String(angle);"
+    "document.querySelectorAll('[data-servo-angle]').forEach(item=>item.classList.toggle("
+    "'active',Number(item.dataset.servoAngle)===angle))}catch(_){}}"
+    "async function setServoAngle(button){const buttons=document.querySelectorAll('[data-servo-angle]');"
+    "buttons.forEach(item=>item.disabled=true);try{const {response,data}=await requestJson("
+    "'/api/servo_angle?a='+button.dataset.servoAngle,{method:'POST'});"
+    "if(!response.ok||data.ok===false)throw new Error(data.message||'Servo angle update failed');"
+    "$('servoAngle').textContent=String(data.angle);"
+    "buttons.forEach(item=>item.classList.toggle('active',item===button));"
+    "toast('\\u89d2\\u5ea6\\u5df2\\u8bbe\\u4e3a '+data.angle+'\\u00b0')}catch(error){"
+    "toast(error.message||'Servo angle update failed',true)}finally{"
+    "buttons.forEach(item=>item.disabled=false)}}"
+    "async function testServo(){const buttons=document.querySelectorAll("
+    "'[data-servo-angle],#servoTest');buttons.forEach(item=>item.disabled=true);try{"
+    "const {response,data}=await requestJson('/api/servo_test',{method:'POST'});"
+    "if(!response.ok||data.ok===false)throw new Error(data.message||'Servo test failed');"
+    "toast('\\u6d4b\\u8bd5\\u5df2\\u53d1\\u9001')}catch(error){"
+    "toast(error.message||'Servo test failed',true)}finally{"
+    "buttons.forEach(item=>item.disabled=false)}}"
     "$('capture').addEventListener('click',capture);"
     "$('verify').addEventListener('click',()=>postAction('/api/face_verify','已触发人脸验证'));"
     "$('enroll').addEventListener('click',async()=>{pausePreview(true);"
@@ -183,8 +227,12 @@ static const char INDEX_HTML[] =
     "$('clear').addEventListener('click',()=>postAction('/api/clear_faces','人脸已清空'));"
     "document.querySelectorAll('[data-preset]').forEach(button=>"
     "button.addEventListener('click',()=>applyTune(button)));"
+    "document.querySelectorAll('[data-servo-angle]').forEach(button=>"
+    "button.addEventListener('click',()=>setServoAngle(button)));"
+    "$('servoTest').addEventListener('click',testServo);"
     "$('closeSnapshot').addEventListener('click',()=>{$('snapshotPanel').hidden=true});"
-    "refreshStatus();nextFrame();setInterval(refreshStatus,2500);"
+    "refreshStatus();refreshServoAngle();nextFrame();setInterval(refreshStatus,2500);"
+    "setInterval(refreshServoAngle,2500);"
     "</script>"
     "</body>"
     "</html>";
@@ -232,13 +280,15 @@ static esp_err_t status_handler(httpd_req_t *req)
     mode = "phase1_test";
 #endif
 
-    char json[160];
+    char json[192];
     snprintf(json, sizeof(json),
-             "{\"ble_ok\":%s,\"face_ok\":%s,\"enrolled\":%d,\"mode\":\"%s\"}",
+             "{\"ble_ok\":%s,\"face_ok\":%s,\"enrolled\":%d,\"mode\":\"%s\","
+             "\"servo_angle\":%d}",
              ble_ok ? "true" : "false",
              face_ok ? "true" : "false",
              face_recog_enrolled_count(),
-             mode);
+             mode,
+             servo_ctrl_get_press_angle());
     return send_json(req, json, HTTPD_200);
 }
 
@@ -312,6 +362,44 @@ static esp_err_t cam_tune_handler(httpd_req_t *req)
     return send_json(req, json, HTTPD_200);
 }
 
+static esp_err_t servo_angle_handler(httpd_req_t *req)
+{
+    char query[32];
+    char angle_value[12];
+    esp_err_t err = httpd_req_get_url_query_str(req, query, sizeof(query));
+    if (err != ESP_OK ||
+        httpd_query_key_value(query, "a", angle_value, sizeof(angle_value)) != ESP_OK) {
+        return send_json(req,
+                         "{\"ok\":false,\"message\":\"angle must be 60..270\"}",
+                         HTTPD_400);
+    }
+
+    char *end = NULL;
+    long angle = strtol(angle_value, &end, 10);
+    if (end == angle_value || end == NULL || *end != '\0' || angle < 60 || angle > 270) {
+        return send_json(req,
+                         "{\"ok\":false,\"message\":\"angle must be 60..270\"}",
+                         HTTPD_400);
+    }
+
+    err = servo_ctrl_set_press_angle((int)angle);
+    if (err != ESP_OK) {
+        return send_json(req,
+                         "{\"ok\":false,\"message\":\"failed to persist servo angle\"}",
+                         HTTPD_500);
+    }
+
+    char json[48];
+    snprintf(json, sizeof(json), "{\"ok\":true,\"angle\":%ld}", angle);
+    return send_json(req, json, HTTPD_200);
+}
+
+static esp_err_t servo_test_handler(httpd_req_t *req)
+{
+    servo_ctrl_trigger_unlock();
+    return send_json(req, "{\"ok\":true}", HTTPD_200);
+}
+
 static void wifi_event_handler(void *arg, esp_event_base_t event_base,
                                int32_t event_id, void *event_data)
 {
@@ -378,6 +466,16 @@ static esp_err_t start_http_server(void)
         .method = HTTP_POST,
         .handler = cam_tune_handler,
     };
+    static const httpd_uri_t servo_angle_uri = {
+        .uri = "/api/servo_angle",
+        .method = HTTP_POST,
+        .handler = servo_angle_handler,
+    };
+    static const httpd_uri_t servo_test_uri = {
+        .uri = "/api/servo_test",
+        .method = HTTP_POST,
+        .handler = servo_test_handler,
+    };
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = 80;
@@ -398,6 +496,8 @@ static esp_err_t start_http_server(void)
         &enroll_uri,
         &clear_faces_uri,
         &cam_tune_uri,
+        &servo_angle_uri,
+        &servo_test_uri,
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
         err = register_uri(s_http_server, uris[i]);
