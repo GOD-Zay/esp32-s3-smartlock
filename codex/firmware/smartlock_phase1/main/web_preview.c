@@ -997,6 +997,7 @@ static esp_err_t start_http_server(void)
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = 80;
     config.stack_size = 8192;
+    config.max_uri_handlers = 16;
     config.max_open_sockets = 7;
     config.lru_purge_enable = true;
 
