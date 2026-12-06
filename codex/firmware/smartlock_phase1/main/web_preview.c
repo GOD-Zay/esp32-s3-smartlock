@@ -851,6 +851,7 @@ static esp_err_t stream_handler(httpd_req_t *req)
 
     char part_buf[128];
     s_stream_active = true;
+    ble_ibeacon_set_enabled(false);
     while (true) {
         portENTER_CRITICAL(&s_ap_client_lock);
         bool has_sta = (s_ap_client_count > 0);
@@ -878,6 +879,7 @@ static esp_err_t stream_handler(httpd_req_t *req)
         vTaskDelay(pdMS_TO_TICKS(10));
     }
     s_stream_active = false;
+    ble_ibeacon_set_enabled(true);
 
     return err;
 }
@@ -1331,7 +1333,7 @@ static esp_err_t start_http_server(void)
     stream_config.ctrl_port = 32769;
     stream_config.stack_size = 8192;
     stream_config.max_uri_handlers = 2;
-    stream_config.max_open_sockets = 2;
+    stream_config.max_open_sockets = 1;
     stream_config.lru_purge_enable = true;
     stream_config.recv_wait_timeout = 5;
     stream_config.send_wait_timeout = 5;
