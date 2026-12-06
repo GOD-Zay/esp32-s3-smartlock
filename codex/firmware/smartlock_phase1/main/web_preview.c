@@ -14,6 +14,8 @@
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
+#include "esp_heap_caps.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
 #include "esp_wifi_default.h"
 #include "face_hook.h"
@@ -21,18 +23,21 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/portmacro.h"
 #include "freertos/task.h"
+#include "lwip/sockets.h"
 #include "sdkconfig.h"
 #include "servo_ctrl.h"
 #include "web_auth.h"
 
 static const char *TAG = "web_preview";
 
-#define CAPTURE_JPEG_QUALITY 45
+#define CAPTURE_JPEG_QUALITY 30
+#define STREAM_JPEG_QUALITY  28
 #define WEB_BODY_MAX         512
 #define WEB_COOKIE_MAX       256
 #define WEB_PASSWORD_MAX     63
 
 static httpd_handle_t s_http_server;
+static httpd_handle_t s_stream_server;
 static bool s_started;
 static int s_ap_client_count;
 static portMUX_TYPE s_ap_client_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -253,10 +258,12 @@ static const char INDEX_HTML[] =
     "'active',Number(item.dataset.servoAngle)===angle))}catch(_){"
     "setState('ble',false,'已匹配','离线');setState('face',false,'已通过','离线')}}"
     "function nextFrame(){if(previewPaused)return;const request=++frameRequest,image=$('live');"
-    "image.onload=()=>{if(request!==frameRequest)return;$('cameraState').textContent='实时';"
-    "frameTimer=setTimeout(nextFrame,150)};image.onerror=()=>{if(request!==frameRequest)return;"
-    "$('cameraState').textContent='重连中';frameTimer=setTimeout(nextFrame,1200)};"
-    "image.src='/capture?t='+Date.now()}"
+    "image.onload=()=>{if(request!==frameRequest)return;$('cameraState').textContent='实时'};"
+    "image.onerror=()=>{if(request!==frameRequest)return;"
+    "$('cameraState').textContent='重连中';frameTimer=setTimeout(nextFrame,1500)};"
+    "image.src=location.protocol+'//'+location.hostname+':81/stream?t='+Date.now();"
+    "setTimeout(()=>{if(request===frameRequest&&image.naturalWidth>0)"
+    "$('cameraState').textContent='实时'},2000)}"
     "function pausePreview(paused){previewPaused=paused;clearTimeout(frameTimer);"
     "if(paused){frameRequest++;$('live').removeAttribute('src')}else nextFrame()}"
     "async function capture(){pausePreview(true);const button=$('capture');button.disabled=true;"
@@ -317,7 +324,7 @@ static const char INDEX_HTML[] =
     "finally{button.disabled=false}});"
     "$('logout').addEventListener('click',async()=>{try{await requestJson('/api/logout',"
     "{method:'POST'})}finally{location.replace('/login')}});"
-    "refreshStatus();nextFrame();setInterval(refreshStatus,2500);"
+    "refreshStatus();nextFrame();setInterval(refreshStatus,3000);"
     "</script></body></html>";
 
 static const char UNAUTHORIZED_JSON[] =
@@ -728,8 +735,12 @@ static esp_err_t capture_handler(httpd_req_t *req)
 
     uint8_t *jpg_buf = NULL;
     size_t jpg_len = 0;
+    int64_t t0 = esp_timer_get_time();
     esp_err_t err = camera_ctrl_capture_jpeg(&jpg_buf, &jpg_len, CAPTURE_JPEG_QUALITY);
+    int64_t t1 = esp_timer_get_time();
     if (err != ESP_OK) {
+        ESP_LOGW(TAG, "/capture jpeg failed: %s (%ld ms)",
+                 esp_err_to_name(err), (long)((t1 - t0) / 1000));
         return send_json(req,
                          "{\"ok\":false,\"message\":\"摄像头抓拍失败\"}",
                          HTTPD_500);
@@ -738,7 +749,63 @@ static esp_err_t capture_handler(httpd_req_t *req)
     httpd_resp_set_type(req, "image/jpeg");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     err = httpd_resp_send(req, (const char *)jpg_buf, (ssize_t)jpg_len);
+    int64_t t2 = esp_timer_get_time();
     free(jpg_buf);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "/capture send failed: len=%u cap=%ldms send=%ldms err=%s",
+                 (unsigned)jpg_len, (long)((t1 - t0) / 1000),
+                 (long)((t2 - t1) / 1000), esp_err_to_name(err));
+    }
+    return err;
+}
+
+#define STREAM_BOUNDARY "123456789000000000000987654321"
+static const char STREAM_CONTENT_TYPE[] =
+    "multipart/x-mixed-replace;boundary=" STREAM_BOUNDARY;
+static const char STREAM_PART_FMT[] =
+    "\r\n--" STREAM_BOUNDARY "\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n";
+
+static esp_err_t stream_handler(httpd_req_t *req)
+{
+    if (!request_is_authenticated(req)) {
+        return send_unauthorized(req);
+    }
+
+    int sockfd = httpd_req_to_sockfd(req);
+    if (sockfd >= 0) {
+        int nodelay = 1;
+        setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    }
+
+    esp_err_t err = httpd_resp_set_type(req, STREAM_CONTENT_TYPE);
+    if (err != ESP_OK) {
+        return err;
+    }
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+
+    char part_buf[128];
+    while (web_preview_has_client()) {
+        uint8_t *jpg_buf = NULL;
+        size_t jpg_len = 0;
+        err = camera_ctrl_capture_jpeg(&jpg_buf, &jpg_len, STREAM_JPEG_QUALITY);
+        if (err != ESP_OK) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+
+        int hlen = snprintf(part_buf, sizeof(part_buf), STREAM_PART_FMT, (unsigned)jpg_len);
+        err = httpd_resp_send_chunk(req, part_buf, hlen);
+        if (err == ESP_OK) {
+            err = httpd_resp_send_chunk(req, (const char *)jpg_buf, (ssize_t)jpg_len);
+        }
+        free(jpg_buf);
+        if (err != ESP_OK) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+
     return err;
 }
 
@@ -1033,10 +1100,10 @@ static esp_err_t start_http_server(void)
     config.server_port = 80;
     config.stack_size = 8192;
     config.max_uri_handlers = 16;
-    config.max_open_sockets = 7;
+    config.max_open_sockets = 4;
     config.lru_purge_enable = true;
-    config.recv_wait_timeout = 10;
-    config.send_wait_timeout = 10;
+    config.recv_wait_timeout = 5;
+    config.send_wait_timeout = 5;
 
     esp_err_t err = httpd_start(&s_http_server, &config);
     if (err != ESP_OK) {
@@ -1068,6 +1135,38 @@ static esp_err_t start_http_server(void)
     }
 
     ESP_LOGI(TAG, "HTTP admin ready at http://192.168.4.1/");
+
+    httpd_config_t stream_config = HTTPD_DEFAULT_CONFIG();
+    stream_config.server_port = 81;
+    stream_config.ctrl_port = 32769;
+    stream_config.stack_size = 8192;
+    stream_config.max_uri_handlers = 2;
+    stream_config.max_open_sockets = 2;
+    stream_config.lru_purge_enable = true;
+    stream_config.recv_wait_timeout = 5;
+    stream_config.send_wait_timeout = 5;
+
+    static const httpd_uri_t stream_uri = {
+        .uri = "/stream",
+        .method = HTTP_GET,
+        .handler = stream_handler,
+    };
+
+    err = httpd_start(&s_stream_server, &stream_config);
+    if (err == ESP_OK) {
+        err = register_uri(s_stream_server, &stream_uri);
+        if (err != ESP_OK) {
+            httpd_stop(s_stream_server);
+            s_stream_server = NULL;
+        } else {
+            ESP_LOGI(TAG, "MJPEG stream ready at http://192.168.4.1:81/stream");
+        }
+    } else {
+        ESP_LOGW(TAG, "Failed to start MJPEG stream server on port 81: %s (free internal=%u)",
+                 esp_err_to_name(err),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    }
+
     return ESP_OK;
 }
 
@@ -1141,7 +1240,8 @@ esp_err_t web_preview_start(void)
     if (err != ESP_OK) {
         return err;
     }
-    esp_wifi_set_max_tx_power(68);
+    esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW20);
+    esp_wifi_set_max_tx_power(52);
 
     err = start_http_server();
     if (err != ESP_OK) {

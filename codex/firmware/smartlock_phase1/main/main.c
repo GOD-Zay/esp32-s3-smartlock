@@ -180,5 +180,7 @@ void app_main(void)
         ESP_LOGE(TAG, "USB camera preview failed to start: %s", esp_err_to_name(usb_err));
     }
 
-    xTaskCreate(smartlock_control_task, "smartlock_ctrl", 4096, NULL, 5, NULL);
+    if (xTaskCreate(smartlock_control_task, "smartlock_ctrl", 4096, NULL, 5, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create control task (internal RAM exhausted)");
+    }
 }
