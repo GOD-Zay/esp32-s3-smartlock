@@ -24,6 +24,7 @@
 #include "freertos/portmacro.h"
 #include "freertos/task.h"
 #include "lwip/sockets.h"
+#include "nvs.h"
 #include "sdkconfig.h"
 #include "servo_ctrl.h"
 #include "web_auth.h"
@@ -35,6 +36,15 @@ static const char *TAG = "web_preview";
 #define WEB_BODY_MAX         512
 #define WEB_COOKIE_MAX       256
 #define WEB_PASSWORD_MAX     63
+#define WIFI_CFG_NAMESPACE   "wifi_cfg"
+#define WIFI_CFG_SSID_KEY    "sta_ssid"
+#define WIFI_CFG_PASS_KEY    "sta_pass"
+#define WIFI_SSID_MAX        32
+#define WIFI_PASS_MAX        63
+#define WIFI_AP_FALLBACK_US  (20LL * 1000 * 1000)
+#define WIFI_STA_RETRY_US    (5LL * 1000 * 1000)
+
+static const char DEFAULT_AP_PASSWORD[] = "12345678";
 
 static httpd_handle_t s_http_server;
 static httpd_handle_t s_stream_server;
@@ -42,6 +52,15 @@ static bool s_started;
 static int s_ap_client_count;
 static volatile bool s_stream_active;
 static portMUX_TYPE s_ap_client_lock = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE s_wifi_state_lock = portMUX_INITIALIZER_UNLOCKED;
+static char s_ap_password[64];
+static char s_sta_ssid[WIFI_SSID_MAX + 1];
+static char s_sta_password[WIFI_PASS_MAX + 1];
+static bool s_wifi_initialized;
+static bool s_sta_credentials_configured;
+static bool s_sta_connected;
+static esp_timer_handle_t s_ap_fallback_timer;
+static esp_timer_handle_t s_sta_retry_timer;
 
 static const char LOGIN_HTML[] =
     "<!doctype html>"
@@ -251,6 +270,14 @@ static const char INDEX_HTML[] =
     "<button data-ble-rssi=\"-75\">-75 厚门</button>"
     "<button data-ble-rssi=\"-80\">-80 极远</button>"
     "<button data-ble-rssi=\"-85\">-85 最大</button></div></section>"
+    "<section class=\"panel security\"><h2>门锁家用 Wi-Fi 配置</h2>"
+    "<form class=\"security-form\" id=\"wifiForm\">"
+    "<div class=\"field\"><label for=\"staSsid\">2.4GHz Wi-Fi 名称</label>"
+    "<input id=\"staSsid\" name=\"ssid\" maxlength=\"32\" required></div>"
+    "<div class=\"field\"><label for=\"staPass\">Wi-Fi 密码</label>"
+    "<input id=\"staPass\" name=\"pass\" type=\"password\" minlength=\"8\" maxlength=\"63\" required></div>"
+    "<button class=\"primary\" id=\"saveWifi\" type=\"submit\">保存并重连</button>"
+    "</form></section>"
     "<section class=\"panel security\"><h2>后台安全设置</h2>"
     "<form class=\"security-form\" id=\"passwordForm\">"
     "<div class=\"field\"><label for=\"oldPass\">原密码</label>"
@@ -392,6 +419,14 @@ static const char INDEX_HTML[] =
     "setTimeout(()=>location.replace('/login'),900)}"
     "catch(error){toast(error.message||'密码修改失败',true)}"
     "finally{button.disabled=false}});"
+    "$('wifiForm').addEventListener('submit',async event=>{event.preventDefault();"
+    "const button=$('saveWifi');button.disabled=true;try{const {response,data}="
+    "await requestJson('/api/wifi_set',{method:'POST',"
+    "headers:{'Content-Type':'application/x-www-form-urlencoded'},"
+    "body:new URLSearchParams({ssid:$('staSsid').value.trim(),pass:$('staPass').value})});"
+    "if(!response.ok||data.ok===false)throw new Error(data.message||'Wi-Fi 设置失败');"
+    "toast(data.message||'已保存，门锁正在连接新 Wi-Fi...')}catch(error){"
+    "toast(error.message||'Wi-Fi 设置失败',true)}finally{button.disabled=false}});"
     "$('logout').addEventListener('click',async()=>{try{await requestJson('/api/logout',"
     "{method:'POST'})}finally{location.replace('/login')}});"
     "refreshStatus();nextFrame();setInterval(refreshStatus,3000);"
@@ -1051,7 +1086,7 @@ static esp_err_t servo_test_handler(httpd_req_t *req)
         return send_unauthorized(req);
     }
 
-    servo_ctrl_trigger_unlock();
+    servo_ctrl_request_unlock();
     return send_json(req, "{\"ok\":true}", HTTPD_200);
 }
 
@@ -1155,11 +1190,276 @@ static esp_err_t cam_flip_handler(httpd_req_t *req)
                      HTTPD_200);
 }
 
+static esp_err_t wifi_set_handler(httpd_req_t *req)
+{
+    if (!request_is_authenticated(req)) {
+        return send_unauthorized(req);
+    }
+
+    char ssid[WIFI_SSID_MAX + 1] = {0};
+    char pass[WIFI_PASS_MAX + 1] = {0};
+    if (parse_body_fields(req, "ssid", ssid, sizeof(ssid),
+                          "pass", pass, sizeof(pass)) != ESP_OK) {
+        return send_json(req,
+                         "{\"ok\":false,\"message\":\"Wi-Fi名称和密码不能为空\"}",
+                         HTTPD_400);
+    }
+
+    esp_err_t err = web_preview_set_sta_credentials(ssid, pass);
+    if (err != ESP_OK) {
+        return send_json(req,
+                         "{\"ok\":false,\"message\":\"Wi-Fi名称需1-32位且密码需8-63位\"}",
+                         HTTPD_400);
+    }
+    return send_json(req,
+                     "{\"ok\":true,\"message\":\"已保存并开始连接家用 Wi-Fi\"}",
+                     HTTPD_200);
+}
+
+static bool wifi_value_is_configured(const char *value)
+{
+    return value != NULL && value[0] != '\0' && strcmp(value, "***") != 0;
+}
+
+static bool wifi_ssid_is_valid(const char *ssid)
+{
+    if (ssid == NULL) {
+        return false;
+    }
+    size_t length = strlen(ssid);
+    return length >= 1 && length <= WIFI_SSID_MAX;
+}
+
+static bool wifi_password_is_valid(const char *password)
+{
+    if (password == NULL) {
+        return false;
+    }
+    size_t length = strlen(password);
+    return length >= 8 && length <= WIFI_PASS_MAX;
+}
+
+static void load_wifi_credentials(void)
+{
+    memset(s_sta_ssid, 0, sizeof(s_sta_ssid));
+    memset(s_sta_password, 0, sizeof(s_sta_password));
+
+    const char *config_ssid = CONFIG_SMARTLOCK_WIFI_STA_SSID;
+    const char *config_password = CONFIG_SMARTLOCK_WIFI_STA_PASSWORD;
+    if (wifi_value_is_configured(config_ssid) && wifi_ssid_is_valid(config_ssid)) {
+        memcpy(s_sta_ssid, config_ssid, strlen(config_ssid) + 1);
+    }
+    if (wifi_value_is_configured(config_password) &&
+        wifi_password_is_valid(config_password)) {
+        memcpy(s_sta_password, config_password, strlen(config_password) + 1);
+    }
+
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open(WIFI_CFG_NAMESPACE, NVS_READONLY, &nvs);
+    if (err == ESP_OK) {
+        char stored_ssid[WIFI_SSID_MAX + 2] = {0};
+        size_t ssid_len = sizeof(stored_ssid);
+        err = nvs_get_str(nvs, WIFI_CFG_SSID_KEY, stored_ssid, &ssid_len);
+        if (err == ESP_OK && wifi_value_is_configured(stored_ssid) &&
+            wifi_ssid_is_valid(stored_ssid)) {
+            memcpy(s_sta_ssid, stored_ssid, strlen(stored_ssid) + 1);
+        } else if (err == ESP_OK && wifi_value_is_configured(stored_ssid)) {
+            ESP_LOGW(TAG, "Ignoring invalid saved STA SSID");
+        }
+
+        char stored_password[WIFI_PASS_MAX + 2] = {0};
+        size_t password_len = sizeof(stored_password);
+        err = nvs_get_str(nvs, WIFI_CFG_PASS_KEY, stored_password, &password_len);
+        if (err == ESP_OK && wifi_value_is_configured(stored_password) &&
+            wifi_password_is_valid(stored_password)) {
+            memcpy(s_sta_password, stored_password, strlen(stored_password) + 1);
+        } else if (err == ESP_OK && wifi_value_is_configured(stored_password)) {
+            ESP_LOGW(TAG, "Ignoring invalid saved STA password");
+        }
+        nvs_close(nvs);
+    }
+
+    s_sta_credentials_configured =
+        wifi_value_is_configured(s_sta_ssid) &&
+        wifi_value_is_configured(s_sta_password) &&
+        wifi_ssid_is_valid(s_sta_ssid) &&
+        wifi_password_is_valid(s_sta_password);
+    if (!s_sta_credentials_configured) {
+        s_sta_ssid[0] = '\0';
+        s_sta_password[0] = '\0';
+    }
+}
+
+static void fill_ap_config(wifi_config_t *config)
+{
+    memset(config, 0, sizeof(*config));
+    size_t ssid_len = strlen(CONFIG_SMARTLOCK_WIFI_AP_SSID);
+    size_t password_len = strlen(s_ap_password);
+    memcpy(config->ap.ssid, CONFIG_SMARTLOCK_WIFI_AP_SSID, ssid_len);
+    config->ap.ssid_len = (uint8_t)ssid_len;
+    memcpy(config->ap.password, s_ap_password, password_len);
+    config->ap.channel = 6;
+    config->ap.authmode = WIFI_AUTH_WPA2_PSK;
+    config->ap.pairwise_cipher = WIFI_CIPHER_TYPE_CCMP;
+    config->ap.max_connection = 4;
+    config->ap.pmf_cfg.required = false;
+    config->ap.pmf_cfg.capable = false;
+}
+
+static void fill_sta_config(wifi_config_t *config, const char *ssid,
+                            const char *password)
+{
+    memset(config, 0, sizeof(*config));
+    memcpy(config->sta.ssid, ssid, strlen(ssid));
+    memcpy(config->sta.password, password, strlen(password));
+    config->sta.threshold.authmode = WIFI_AUTH_WPA_WPA2_PSK;
+    config->sta.pmf_cfg.capable = false;
+    config->sta.pmf_cfg.required = false;
+}
+
+static bool wifi_mode_has_sta(wifi_mode_t mode)
+{
+    return mode == WIFI_MODE_STA || mode == WIFI_MODE_APSTA;
+}
+
+static void start_ap_fallback_timer(void)
+{
+    if (s_ap_fallback_timer == NULL || esp_timer_is_active(s_ap_fallback_timer)) {
+        return;
+    }
+    esp_err_t err = esp_timer_start_once(s_ap_fallback_timer, WIFI_AP_FALLBACK_US);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Failed to start AP fallback timer: %s", esp_err_to_name(err));
+    }
+}
+
+static void start_sta_retry_timer(void)
+{
+    if (s_sta_retry_timer == NULL || esp_timer_is_active(s_sta_retry_timer)) {
+        return;
+    }
+    esp_err_t err = esp_timer_start_once(s_sta_retry_timer, WIFI_STA_RETRY_US);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Failed to start STA retry timer: %s", esp_err_to_name(err));
+    }
+}
+
+static esp_err_t enable_ap_fallback(void)
+{
+    wifi_mode_t mode;
+    esp_err_t err = esp_wifi_get_mode(&mode);
+    if (err != ESP_OK) {
+        return err;
+    }
+    if (mode != WIFI_MODE_APSTA) {
+        err = esp_wifi_set_mode(WIFI_MODE_APSTA);
+        if (err != ESP_OK) {
+            return err;
+        }
+    }
+
+    wifi_config_t ap_config;
+    fill_ap_config(&ap_config);
+    err = esp_wifi_set_config(WIFI_IF_AP, &ap_config);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW20);
+    if (err != ESP_OK) {
+        return err;
+    }
+    ESP_LOGI(TAG, "Emergency SoftAP enabled: SSID=\"%s\" IP=192.168.4.1",
+             CONFIG_SMARTLOCK_WIFI_AP_SSID);
+    return ESP_OK;
+}
+
+static void ap_fallback_timer_cb(void *arg)
+{
+    (void)arg;
+    bool configured;
+    bool connected;
+    portENTER_CRITICAL(&s_wifi_state_lock);
+    configured = s_sta_credentials_configured;
+    connected = s_sta_connected;
+    portEXIT_CRITICAL(&s_wifi_state_lock);
+    if (!configured || connected) {
+        return;
+    }
+
+    esp_err_t err = enable_ap_fallback();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Emergency SoftAP fallback failed: %s", esp_err_to_name(err));
+        start_ap_fallback_timer();
+    }
+}
+
+static void sta_retry_timer_cb(void *arg)
+{
+    (void)arg;
+    bool configured;
+    bool connected;
+    portENTER_CRITICAL(&s_wifi_state_lock);
+    configured = s_sta_credentials_configured;
+    connected = s_sta_connected;
+    portEXIT_CRITICAL(&s_wifi_state_lock);
+    if (!configured || connected) {
+        return;
+    }
+
+    wifi_mode_t mode;
+    if (esp_wifi_get_mode(&mode) == ESP_OK && wifi_mode_has_sta(mode)) {
+        esp_err_t err = esp_wifi_connect();
+        if (err != ESP_OK) {
+            ESP_LOGD(TAG, "Wi-Fi reconnect attempt: %s", esp_err_to_name(err));
+        }
+    }
+}
+
 static void wifi_event_handler(void *arg, esp_event_base_t event_base,
                                int32_t event_id, void *event_data)
 {
     (void)arg;
-    (void)event_base;
+
+    if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
+        const ip_event_got_ip_t *event = (const ip_event_got_ip_t *)event_data;
+        char ssid[sizeof(s_sta_ssid)];
+
+        portENTER_CRITICAL(&s_wifi_state_lock);
+        s_sta_connected = true;
+        memcpy(ssid, s_sta_ssid, sizeof(ssid));
+        portEXIT_CRITICAL(&s_wifi_state_lock);
+
+        if (s_ap_fallback_timer != NULL && esp_timer_is_active(s_ap_fallback_timer)) {
+            (void)esp_timer_stop(s_ap_fallback_timer);
+        }
+        if (s_sta_retry_timer != NULL && esp_timer_is_active(s_sta_retry_timer)) {
+            (void)esp_timer_stop(s_sta_retry_timer);
+        }
+
+        ESP_LOGI(TAG, "Wi-Fi station connected: SSID=\"%s\" IP=" IPSTR,
+                 ssid, IP2STR(&event->ip_info.ip));
+
+        int ap_clients;
+        portENTER_CRITICAL(&s_ap_client_lock);
+        ap_clients = s_ap_client_count;
+        portEXIT_CRITICAL(&s_ap_client_lock);
+        wifi_mode_t mode;
+        if (ap_clients == 0 && esp_wifi_get_mode(&mode) == ESP_OK &&
+            mode == WIFI_MODE_APSTA) {
+            esp_err_t err = esp_wifi_set_mode(WIFI_MODE_STA);
+            if (err == ESP_OK) {
+                ESP_LOGI(TAG, "Station connected; disabling emergency SoftAP");
+            } else {
+                ESP_LOGW(TAG, "Failed to disable emergency SoftAP: %s",
+                         esp_err_to_name(err));
+            }
+        }
+        return;
+    }
+
+    if (event_base != WIFI_EVENT) {
+        return;
+    }
 
     if (event_id == WIFI_EVENT_AP_START) {
         ESP_LOGI(TAG, "SoftAP started: SSID=\"%s\" IP=192.168.4.1",
@@ -1170,7 +1470,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         portENTER_CRITICAL(&s_ap_client_lock);
         s_ap_client_count++;
         portEXIT_CRITICAL(&s_ap_client_lock);
-        ESP_LOGI(TAG, "Station connected: " MACSTR, MAC2STR(event->mac));
+        ESP_LOGI(TAG, "SoftAP client connected: " MACSTR, MAC2STR(event->mac));
     } else if (event_id == WIFI_EVENT_AP_STADISCONNECTED) {
         const wifi_event_ap_stadisconnected_t *event =
             (const wifi_event_ap_stadisconnected_t *)event_data;
@@ -1179,17 +1479,129 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
             s_ap_client_count--;
         }
         portEXIT_CRITICAL(&s_ap_client_lock);
-        ESP_LOGI(TAG, "Station disconnected: " MACSTR, MAC2STR(event->mac));
+        ESP_LOGI(TAG, "SoftAP client disconnected: " MACSTR, MAC2STR(event->mac));
     } else if (event_id == WIFI_EVENT_AP_STOP) {
         portENTER_CRITICAL(&s_ap_client_lock);
         s_ap_client_count = 0;
         portEXIT_CRITICAL(&s_ap_client_lock);
+    } else if (event_id == WIFI_EVENT_STA_DISCONNECTED) {
+        const wifi_event_sta_disconnected_t *event =
+            (const wifi_event_sta_disconnected_t *)event_data;
+        bool configured;
+        portENTER_CRITICAL(&s_wifi_state_lock);
+        s_sta_connected = false;
+        configured = s_sta_credentials_configured;
+        portEXIT_CRITICAL(&s_wifi_state_lock);
+        if (configured) {
+            ESP_LOGW(TAG, "Wi-Fi station disconnected (reason=%d); retrying",
+                     event != NULL ? event->reason : -1);
+            start_ap_fallback_timer();
+            start_sta_retry_timer();
+        }
     }
 }
 
 bool web_preview_has_client(void)
 {
     return s_stream_active;
+}
+
+bool web_preview_is_sta_connected(void)
+{
+    bool connected;
+    portENTER_CRITICAL(&s_wifi_state_lock);
+    connected = s_sta_connected;
+    portEXIT_CRITICAL(&s_wifi_state_lock);
+    return connected;
+}
+
+void web_preview_get_sta_ssid(char *out, size_t cap)
+{
+    if (out == NULL || cap == 0) {
+        return;
+    }
+    portENTER_CRITICAL(&s_wifi_state_lock);
+    snprintf(out, cap, "%s", s_sta_ssid);
+    portEXIT_CRITICAL(&s_wifi_state_lock);
+}
+
+esp_err_t web_preview_set_sta_credentials(const char *ssid, const char *password)
+{
+    if (!wifi_ssid_is_valid(ssid) || !wifi_password_is_valid(password)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_wifi_initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open(WIFI_CFG_NAMESPACE, NVS_READWRITE, &nvs);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = nvs_set_str(nvs, WIFI_CFG_SSID_KEY, ssid);
+    if (err == ESP_OK) {
+        err = nvs_set_str(nvs, WIFI_CFG_PASS_KEY, password);
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(nvs);
+    }
+    nvs_close(nvs);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to persist Wi-Fi credentials: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    err = esp_wifi_disconnect();
+    if (err != ESP_OK && err != ESP_ERR_WIFI_NOT_STARTED) {
+        ESP_LOGW(TAG, "Wi-Fi disconnect before credential update failed: %s",
+                 esp_err_to_name(err));
+    }
+
+    wifi_mode_t mode;
+    err = esp_wifi_get_mode(&mode);
+    if (err != ESP_OK) {
+        return err;
+    }
+    if (!wifi_mode_has_sta(mode)) {
+        err = esp_wifi_set_mode(WIFI_MODE_APSTA);
+        if (err != ESP_OK) {
+            return err;
+        }
+    }
+
+    wifi_config_t sta_config;
+    fill_sta_config(&sta_config, ssid, password);
+    err = esp_wifi_set_config(WIFI_IF_STA, &sta_config);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to apply Wi-Fi station config: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    portENTER_CRITICAL(&s_wifi_state_lock);
+    memset(s_sta_ssid, 0, sizeof(s_sta_ssid));
+    memset(s_sta_password, 0, sizeof(s_sta_password));
+    memcpy(s_sta_ssid, ssid, strlen(ssid) + 1);
+    memcpy(s_sta_password, password, strlen(password) + 1);
+    s_sta_credentials_configured = true;
+    s_sta_connected = false;
+    portEXIT_CRITICAL(&s_wifi_state_lock);
+
+    if (s_ap_fallback_timer != NULL && esp_timer_is_active(s_ap_fallback_timer)) {
+        (void)esp_timer_stop(s_ap_fallback_timer);
+    }
+    if (s_sta_retry_timer != NULL && esp_timer_is_active(s_sta_retry_timer)) {
+        (void)esp_timer_stop(s_sta_retry_timer);
+    }
+    start_ap_fallback_timer();
+
+    err = esp_wifi_connect();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Wi-Fi connect after credential update failed: %s",
+                 esp_err_to_name(err));
+        start_sta_retry_timer();
+    }
+    return err;
 }
 
 static esp_err_t register_uri(httpd_handle_t server, const httpd_uri_t *uri)
@@ -1288,11 +1700,16 @@ static esp_err_t start_http_server(void)
         .method = HTTP_POST,
         .handler = cam_flip_handler,
     };
+    static const httpd_uri_t wifi_set_uri = {
+        .uri = "/api/wifi_set",
+        .method = HTTP_POST,
+        .handler = wifi_set_handler,
+    };
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = 80;
     config.stack_size = 8192;
-    config.max_uri_handlers = 20;
+    config.max_uri_handlers = 24;
     config.max_open_sockets = 4;
     config.lru_purge_enable = true;
     config.recv_wait_timeout = 5;
@@ -1321,6 +1738,7 @@ static esp_err_t start_http_server(void)
         &ble_clear_uri,
         &ble_rssi_uri,
         &cam_flip_uri,
+        &wifi_set_uri,
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
         err = register_uri(s_http_server, uris[i]);
@@ -1374,10 +1792,20 @@ esp_err_t web_preview_start(void)
     }
 
     size_t ssid_len = strlen(CONFIG_SMARTLOCK_WIFI_AP_SSID);
-    size_t password_len = strlen(CONFIG_SMARTLOCK_WIFI_AP_PASSWORD);
-    if (ssid_len == 0 || ssid_len > 32 || password_len < 8 || password_len > 63) {
-        ESP_LOGE(TAG, "Invalid SoftAP credentials: SSID must be 1-32 bytes and password 8-63 bytes");
+    if (ssid_len == 0 || ssid_len > WIFI_SSID_MAX) {
+        ESP_LOGE(TAG, "Invalid SoftAP SSID: length must be 1-32 bytes");
         return ESP_ERR_INVALID_ARG;
+    }
+
+    memset(s_ap_password, 0, sizeof(s_ap_password));
+    const char *configured_ap_password = CONFIG_SMARTLOCK_WIFI_AP_PASSWORD;
+    if (wifi_value_is_configured(configured_ap_password) &&
+        wifi_password_is_valid(configured_ap_password)) {
+        memcpy(s_ap_password, configured_ap_password,
+               strlen(configured_ap_password) + 1);
+    } else {
+        memcpy(s_ap_password, DEFAULT_AP_PASSWORD, strlen(DEFAULT_AP_PASSWORD) + 1);
+        ESP_LOGW(TAG, "SoftAP password placeholder/invalid; using development password");
     }
 
     esp_err_t err = web_auth_init();
@@ -1400,45 +1828,106 @@ esp_err_t web_preview_start(void)
         ESP_LOGE(TAG, "Failed to create default Wi-Fi AP netif");
         return ESP_FAIL;
     }
+    if (esp_netif_create_default_wifi_sta() == NULL) {
+        ESP_LOGE(TAG, "Failed to create default Wi-Fi STA netif");
+        return ESP_FAIL;
+    }
 
     wifi_init_config_t wifi_init_config = WIFI_INIT_CONFIG_DEFAULT();
     err = esp_wifi_init(&wifi_init_config);
     if (err != ESP_OK) {
         return err;
     }
+    s_wifi_initialized = true;
 
     err = esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
                                               wifi_event_handler, NULL, NULL);
     if (err != ESP_OK) {
         return err;
     }
+    err = esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
+                                              wifi_event_handler, NULL, NULL);
+    if (err != ESP_OK) {
+        return err;
+    }
 
-    wifi_config_t wifi_config = {0};
-    memcpy(wifi_config.ap.ssid, CONFIG_SMARTLOCK_WIFI_AP_SSID, ssid_len);
-    wifi_config.ap.ssid_len = (uint8_t)ssid_len;
-    memcpy(wifi_config.ap.password, CONFIG_SMARTLOCK_WIFI_AP_PASSWORD, password_len);
-    wifi_config.ap.password[password_len] = '\0';
-    wifi_config.ap.channel = 6;
-    wifi_config.ap.authmode = WIFI_AUTH_WPA2_PSK;
-    wifi_config.ap.pairwise_cipher = WIFI_CIPHER_TYPE_CCMP;
-    wifi_config.ap.max_connection = 4;
-    wifi_config.ap.pmf_cfg.required = false;
-    wifi_config.ap.pmf_cfg.capable = false;
+    esp_timer_create_args_t fallback_timer_args = {
+        .callback = ap_fallback_timer_cb,
+        .arg = NULL,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "wifi_ap_fallback",
+    };
+    err = esp_timer_create(&fallback_timer_args, &s_ap_fallback_timer);
+    if (err != ESP_OK) {
+        return err;
+    }
+    esp_timer_create_args_t retry_timer_args = {
+        .callback = sta_retry_timer_cb,
+        .arg = NULL,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "wifi_sta_retry",
+    };
+    err = esp_timer_create(&retry_timer_args, &s_sta_retry_timer);
+    if (err != ESP_OK) {
+        esp_timer_delete(s_ap_fallback_timer);
+        s_ap_fallback_timer = NULL;
+        return err;
+    }
 
-    err = esp_wifi_set_mode(WIFI_MODE_AP);
-    if (err != ESP_OK) {
-        return err;
+    load_wifi_credentials();
+    if (s_sta_credentials_configured) {
+        wifi_config_t sta_config;
+        fill_sta_config(&sta_config, s_sta_ssid, s_sta_password);
+
+        err = esp_wifi_set_mode(WIFI_MODE_STA);
+        if (err == ESP_OK) {
+            err = esp_wifi_set_config(WIFI_IF_STA, &sta_config);
+        }
+        if (err == ESP_OK) {
+            err = esp_wifi_start();
+        }
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Wi-Fi station startup failed: %s", esp_err_to_name(err));
+            return err;
+        }
+
+        err = esp_wifi_set_max_tx_power(60);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "Failed to set Wi-Fi TX power: %s", esp_err_to_name(err));
+        }
+        err = esp_wifi_connect();
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "Initial Wi-Fi station connect failed: %s",
+                     esp_err_to_name(err));
+            start_sta_retry_timer();
+        }
+        start_ap_fallback_timer();
+        ESP_LOGI(TAG, "Wi-Fi station startup requested for SSID=\"%s\"", s_sta_ssid);
+    } else {
+        wifi_config_t ap_config;
+        fill_ap_config(&ap_config);
+
+        err = esp_wifi_set_mode(WIFI_MODE_AP);
+        if (err == ESP_OK) {
+            err = esp_wifi_set_config(WIFI_IF_AP, &ap_config);
+        }
+        if (err == ESP_OK) {
+            err = esp_wifi_start();
+        }
+        if (err != ESP_OK) {
+            return err;
+        }
+        esp_err_t bandwidth_err = esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW20);
+        if (bandwidth_err != ESP_OK) {
+            ESP_LOGW(TAG, "Failed to set SoftAP bandwidth: %s",
+                     esp_err_to_name(bandwidth_err));
+        }
+        esp_err_t power_err = esp_wifi_set_max_tx_power(52);
+        if (power_err != ESP_OK) {
+            ESP_LOGW(TAG, "Failed to set SoftAP TX power: %s",
+                     esp_err_to_name(power_err));
+        }
     }
-    err = esp_wifi_set_config(WIFI_IF_AP, &wifi_config);
-    if (err != ESP_OK) {
-        return err;
-    }
-    err = esp_wifi_start();
-    if (err != ESP_OK) {
-        return err;
-    }
-    esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW20);
-    esp_wifi_set_max_tx_power(52);
 
     err = start_http_server();
     if (err != ESP_OK) {

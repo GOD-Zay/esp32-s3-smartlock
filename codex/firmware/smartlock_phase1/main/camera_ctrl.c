@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "driver/gpio.h"
 #include "driver/ledc.h"
 #include "esp_camera.h"
 #include "esp_heap_caps.h"
@@ -30,6 +31,8 @@ static SemaphoreHandle_t s_rgb_scratch_mutex;
 static uint8_t *s_jpeg_scratch;
 static uint8_t *s_rgb_scratch;
 static bool s_flip180 = true;
+static int s_current_preset = -1;
+static unsigned int s_consecutive_fail_count;
 
 static void load_flip180(void)
 {
@@ -40,6 +43,177 @@ static void load_flip180(void)
             s_flip180 = (val != 0);
         }
         nvs_close(nvs);
+    }
+}
+
+static int camera_apply_preset_to_sensor(sensor_t *s, int preset)
+{
+    uint8_t clkrc;
+    gainceiling_t gainceiling;
+    int ae_level;
+
+    switch (preset) {
+    case 0:
+        clkrc = 0x07;
+        gainceiling = GAINCEILING_2X;
+        ae_level = 0;
+        break;
+    case 1:
+        clkrc = 0x0F;
+        gainceiling = GAINCEILING_2X;
+        ae_level = 1;
+        break;
+    case 2:
+        clkrc = 0x07;
+        gainceiling = GAINCEILING_16X;
+        ae_level = 2;
+        break;
+    case 3:
+        clkrc = 0x03;
+        gainceiling = GAINCEILING_2X;
+        ae_level = 0;
+        break;
+    default:
+        return -1;
+    }
+
+    int result = 0;
+    result |= s->set_reg(s, 0x0011, 0xFF, clkrc);
+    result |= s->set_gainceiling(s, gainceiling);
+    result |= s->set_aec2(s, 1);
+    result |= s->set_ae_level(s, ae_level);
+    result |= s->set_reg(s, 0x0113, 0x20, 0x20);
+    return result;
+}
+
+static esp_err_t camera_hw_start_locked(void)
+{
+    camera_config_t config = {
+        .pin_pwdn = CAM_PIN_PWDN,
+        .pin_reset = CAM_PIN_RESET,
+        .pin_xclk = CAM_PIN_XCLK,
+        .pin_sccb_sda = CAM_PIN_SIOD,
+        .pin_sccb_scl = CAM_PIN_SIOC,
+
+        .pin_d7 = CAM_PIN_D7,
+        .pin_d6 = CAM_PIN_D6,
+        .pin_d5 = CAM_PIN_D5,
+        .pin_d4 = CAM_PIN_D4,
+        .pin_d3 = CAM_PIN_D3,
+        .pin_d2 = CAM_PIN_D2,
+        .pin_d1 = CAM_PIN_D1,
+        .pin_d0 = CAM_PIN_D0,
+        .pin_vsync = CAM_PIN_VSYNC,
+        .pin_href = CAM_PIN_HREF,
+        .pin_pclk = CAM_PIN_PCLK,
+
+        .xclk_freq_hz = 24000000,
+        .ledc_timer = LEDC_TIMER_1,
+        .ledc_channel = LEDC_CHANNEL_1,
+
+        .pixel_format = PIXFORMAT_YUV422,
+        .frame_size = FRAMESIZE_QVGA,
+        .jpeg_quality = 12,
+        .fb_count = 1,
+        .fb_location = CAMERA_FB_IN_PSRAM,
+        .grab_mode = CAMERA_GRAB_WHEN_EMPTY,
+    };
+
+    esp_err_t err = esp_camera_init(&config);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_camera_init failed: %s (0x%x)", esp_err_to_name(err), err);
+        return err;
+    }
+
+    sensor_t *s = esp_camera_sensor_get();
+    if (s == NULL) {
+        ESP_LOGE(TAG, "Camera initialized without a sensor");
+        return ESP_FAIL;
+    }
+
+    int result = 0;
+    result |= s->set_whitebal(s, 1);
+    result |= s->set_awb_gain(s, 1);
+    result |= s->set_wb_mode(s, 0);
+    result |= s->set_exposure_ctrl(s, 1);
+    result |= s->set_aec2(s, 1);
+    result |= s->set_ae_level(s, 1);
+    result |= s->set_gain_ctrl(s, 1);
+    result |= s->set_gainceiling(s, GAINCEILING_4X);
+    result |= s->set_bpc(s, 1);
+    result |= s->set_wpc(s, 1);
+    result |= s->set_raw_gma(s, 1);
+    result |= s->set_lenc(s, 1);
+    result |= s->set_contrast(s, 0);
+    result |= s->set_saturation(s, 0);
+    result |= s->set_vflip(s, s_flip180 ? 1 : 0);
+    result |= s->set_hmirror(s, s_flip180 ? 1 : 0);
+    result |= s->set_reg(s, 0x0113, 0x20, 0x20);
+
+    if (result != 0) {
+        ESP_LOGW(TAG, "One or more initial camera sensor settings failed");
+    }
+
+    if (s_current_preset >= 0 &&
+        camera_apply_preset_to_sensor(s, s_current_preset) != 0) {
+        ESP_LOGW(TAG, "Failed to restore camera preset %d", s_current_preset);
+    }
+
+    ESP_LOGI(TAG, "OV2640 YUV422 QVGA ready! PID=0x%04x VER=0x%02x flip180=%d preset=%d",
+             s->id.PID, s->id.VER, s_flip180 ? 1 : 0, s_current_preset);
+    return ESP_OK;
+}
+
+static esp_err_t camera_hw_reset_locked(void)
+{
+    esp_err_t deinit_err = esp_camera_deinit();
+    if (deinit_err != ESP_OK) {
+        ESP_LOGW(TAG, "esp_camera_deinit failed during recovery: %s",
+                 esp_err_to_name(deinit_err));
+    }
+
+    gpio_config_t reset_config = {
+        .pin_bit_mask = 1ULL << CAM_PIN_RESET,
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    esp_err_t err = gpio_config(&reset_config);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to configure camera reset GPIO: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    err = gpio_set_level(CAM_PIN_RESET, 0);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to assert camera reset GPIO: %s", esp_err_to_name(err));
+        return err;
+    }
+    vTaskDelay(pdMS_TO_TICKS(40));
+    err = gpio_set_level(CAM_PIN_RESET, 1);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to release camera reset GPIO: %s", esp_err_to_name(err));
+        return err;
+    }
+    vTaskDelay(pdMS_TO_TICKS(40));
+
+    ESP_LOGW(TAG, "Restarting camera hardware after reset pulse");
+    return camera_hw_start_locked();
+}
+
+static void camera_note_capture_failure_locked(void)
+{
+    s_consecutive_fail_count++;
+    if (s_consecutive_fail_count < 3) {
+        return;
+    }
+
+    s_consecutive_fail_count = 0;
+    ESP_LOGW(TAG, "Camera capture failed 3 consecutive times; resetting hardware");
+    esp_err_t err = camera_hw_reset_locked();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Camera hardware recovery failed: %s", esp_err_to_name(err));
     }
 }
 
@@ -163,67 +337,22 @@ esp_err_t camera_ctrl_init(void)
         return err;
     }
 
-    camera_config_t config = {
-        .pin_pwdn = CAM_PIN_PWDN,
-        .pin_reset = CAM_PIN_RESET,
-        .pin_xclk = CAM_PIN_XCLK,
-        .pin_sccb_sda = CAM_PIN_SIOD,
-        .pin_sccb_scl = CAM_PIN_SIOC,
-
-        .pin_d7 = CAM_PIN_D7,
-        .pin_d6 = CAM_PIN_D6,
-        .pin_d5 = CAM_PIN_D5,
-        .pin_d4 = CAM_PIN_D4,
-        .pin_d3 = CAM_PIN_D3,
-        .pin_d2 = CAM_PIN_D2,
-        .pin_d1 = CAM_PIN_D1,
-        .pin_d0 = CAM_PIN_D0,
-        .pin_vsync = CAM_PIN_VSYNC,
-        .pin_href = CAM_PIN_HREF,
-        .pin_pclk = CAM_PIN_PCLK,
-
-        .xclk_freq_hz = 24000000, /* 套 2A has onboard 24MHz oscillator Y1 */
-        .ledc_timer = LEDC_TIMER_1,
-        .ledc_channel = LEDC_CHANNEL_1,
-
-        .pixel_format = PIXFORMAT_YUV422,
-        .frame_size = FRAMESIZE_QVGA,
-        .jpeg_quality = 12,
-        .fb_count = 1,
-        .fb_location = CAMERA_FB_IN_PSRAM,
-        .grab_mode = CAMERA_GRAB_WHEN_EMPTY,
-    };
-
-    err = esp_camera_init(&config);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "esp_camera_init failed: %s (0x%x)", esp_err_to_name(err), err);
-        return err;
-    }
-
     load_flip180();
-    sensor_t *s = esp_camera_sensor_get();
-    if (s != NULL) {
-        s->set_whitebal(s, 1);
-        s->set_awb_gain(s, 1);
-        s->set_wb_mode(s, 0);
-        s->set_exposure_ctrl(s, 1);
-        s->set_aec2(s, 1);
-        s->set_ae_level(s, 1);
-        s->set_gain_ctrl(s, 1);
-        s->set_gainceiling(s, GAINCEILING_4X);
-        s->set_bpc(s, 1);
-        s->set_wpc(s, 1);
-        s->set_raw_gma(s, 1);
-        s->set_lenc(s, 1);
-        s->set_contrast(s, 0);
-        s->set_saturation(s, 0);
-        s->set_vflip(s, s_flip180 ? 1 : 0);
-        s->set_hmirror(s, s_flip180 ? 1 : 0);
-        s->set_reg(s, 0x0113, 0x20, 0x20);
-        ESP_LOGI(TAG, "OV2640 YUV422 QVGA ready! PID=0x%04x VER=0x%02x flip180=%d", s->id.PID,
-                 s->id.VER, s_flip180 ? 1 : 0);
+    return camera_hw_start_locked();
+}
+
+esp_err_t camera_ctrl_hard_reset(void)
+{
+    if (s_camera_mutex == NULL) {
+        return ESP_ERR_INVALID_STATE;
     }
-    return ESP_OK;
+    if (xSemaphoreTake(s_camera_mutex, portMAX_DELAY) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+
+    esp_err_t err = camera_hw_reset_locked();
+    xSemaphoreGive(s_camera_mutex);
+    return err;
 }
 
 esp_err_t camera_ctrl_set_flip180(bool enable)
@@ -266,32 +395,7 @@ bool camera_ctrl_get_flip180(void)
 
 esp_err_t camera_ctrl_apply_preset(int preset)
 {
-    uint8_t clkrc;
-    gainceiling_t gainceiling;
-    int ae_level;
-
-    switch (preset) {
-    case 0:
-        clkrc = 0x07;
-        gainceiling = GAINCEILING_2X;
-        ae_level = 0;
-        break;
-    case 1:
-        clkrc = 0x0F;
-        gainceiling = GAINCEILING_2X;
-        ae_level = 1;
-        break;
-    case 2:
-        clkrc = 0x07;
-        gainceiling = GAINCEILING_16X;
-        ae_level = 2;
-        break;
-    case 3:
-        clkrc = 0x03;
-        gainceiling = GAINCEILING_2X;
-        ae_level = 0;
-        break;
-    default:
+    if (preset < 0 || preset > 3) {
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -310,20 +414,16 @@ esp_err_t camera_ctrl_apply_preset(int preset)
         return ESP_ERR_INVALID_STATE;
     }
 
-    int result = 0;
-    result |= s->set_reg(s, 0x0011, 0xFF, clkrc);
-    result |= s->set_gainceiling(s, gainceiling);
-    result |= s->set_aec2(s, 1);
-    result |= s->set_ae_level(s, ae_level);
-    result |= s->set_reg(s, 0x0113, 0x20, 0x20);
-
-    xSemaphoreGive(s_camera_mutex);
+    int result = camera_apply_preset_to_sensor(s, preset);
 
     if (result != 0) {
+        xSemaphoreGive(s_camera_mutex);
         ESP_LOGE(TAG, "Failed to apply camera preset %d", preset);
         return ESP_FAIL;
     }
 
+    s_current_preset = preset;
+    xSemaphoreGive(s_camera_mutex);
     ESP_LOGI(TAG, "Applied camera preset %d", preset);
     return ESP_OK;
 }
@@ -352,11 +452,13 @@ esp_err_t camera_ctrl_capture_jpeg(uint8_t **out_buf, size_t *out_len, int quali
 
     camera_fb_t *fb = esp_camera_fb_get();
     if (fb == NULL) {
+        camera_note_capture_failure_locked();
         xSemaphoreGive(s_jpeg_scratch_mutex);
         xSemaphoreGive(s_camera_mutex);
         ESP_LOGE(TAG, "Camera capture failed (esp_camera_fb_get returned NULL)");
         return ESP_FAIL;
     }
+    s_consecutive_fail_count = 0;
 
     if (fb->format != PIXFORMAT_YUV422 || fb->len > CAMERA_FRAME_BYTES) {
         ESP_LOGE(TAG, "Unexpected camera frame (format=%d len=%u)", fb->format,
@@ -425,11 +527,13 @@ esp_err_t camera_ctrl_capture_rgb888(uint8_t *rgb888_buf, int *out_w, int *out_h
 
     camera_fb_t *fb = esp_camera_fb_get();
     if (fb == NULL) {
+        camera_note_capture_failure_locked();
         xSemaphoreGive(s_rgb_scratch_mutex);
         xSemaphoreGive(s_camera_mutex);
         ESP_LOGE(TAG, "Camera capture failed (esp_camera_fb_get returned NULL)");
         return ESP_FAIL;
     }
+    s_consecutive_fail_count = 0;
 
     if (fb->format != PIXFORMAT_YUV422) {
         ESP_LOGE(TAG, "Unexpected camera format: %d", fb->format);

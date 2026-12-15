@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdbool.h>
 #include "esp_err.h"
 
 #ifdef __cplusplus
@@ -30,6 +31,16 @@ int servo_ctrl_get_press_angle(void);
  * @brief Execute one door-unlock stroke: press angle -> hold -> standby angle.
  */
 void servo_ctrl_trigger_unlock(void);
+
+/**
+ * @brief Queue one non-blocking door-unlock request for the control task.
+ */
+void servo_ctrl_request_unlock(void);
+
+/**
+ * @brief Atomically consume a queued door-unlock request.
+ */
+bool servo_ctrl_consume_unlock_request(void);
 
 #ifdef __cplusplus
 }

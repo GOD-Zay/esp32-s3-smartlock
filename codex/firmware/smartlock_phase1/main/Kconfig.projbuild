@@ -86,6 +86,39 @@ menu "SmartLock Phase 1 Configuration"
             characters. Set the real deployment password only in the gitignored
             local sdkconfig, never in this public configuration file.
 
+    config SMARTLOCK_WIFI_STA_SSID
+        string "Home 2.4GHz Wi-Fi SSID"
+        default "***"
+        help
+            Home 2.4GHz Wi-Fi SSID used by the cloud client. Leave as "***"
+            to keep station mode disabled by default.
+
+    config SMARTLOCK_WIFI_STA_PASSWORD
+        string "Home 2.4GHz Wi-Fi password"
+        default "***"
+        help
+            Home 2.4GHz Wi-Fi password used by the cloud client. Set the real
+            credential only in the gitignored local sdkconfig.
+
+    config SMARTLOCK_CLOUD_HOST
+        string "Cloud gateway host or IP"
+        default "***"
+        help
+            Hostname or IP address of the SmartLock cloud gateway. The cloud
+            client is disabled while this remains "***".
+
+    config SMARTLOCK_CLOUD_PORT
+        int "Cloud gateway port"
+        default 8780
+        range 1 65535
+
+    config SMARTLOCK_CLOUD_DEVICE_KEY
+        string "Cloud device authentication key"
+        default "***"
+        help
+            Device key sent in the X-Device-Key WebSocket handshake header.
+            Set the real key only in the gitignored local sdkconfig.
+
     config SMARTLOCK_WEB_ADMIN_USER
         string "Web admin username"
         default "admin"

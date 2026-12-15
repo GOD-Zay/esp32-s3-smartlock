@@ -15,10 +15,10 @@
 #include "freertos/semphr.h"
 #include "host/ble_hs.h"
 #include "host/util/util.h"
-#include "mbedtls/private/aes.h"
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 #include "nvs.h"
+#include "psa/crypto.h"
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
 #include "usb_preview.h"
@@ -50,6 +50,8 @@ static ble_addr_t s_peer_id_addrs[IRK_MAX_SLOTS];
 static uint8_t s_peer_id_count;
 static SemaphoreHandle_t s_bond_lock;
 static bool s_initialized;
+static uint16_t s_owner_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+static esp_timer_handle_t s_owner_rssi_timer;
 
 static const ble_uuid128_t s_pairing_service_uuid =
     BLE_UUID128_INIT(0x50, 0xea, 0xda, 0x30, 0x88, 0x83, 0xb8, 0x9f,
@@ -64,6 +66,8 @@ static const uint8_t s_hid_information_value[] = {0x11, 0x01, 0x00, 0x02};
 
 static int ble_gap_event_cb(struct ble_gap_event *event, void *arg);
 void ble_store_config_init(void);
+static esp_err_t start_ble_scan(void);
+static void start_background_adv_if_needed(void);
 
 static int hex_nibble(char c)
 {
@@ -141,21 +145,32 @@ static bool irk_matches_with_key(const uint8_t key[IRK_LEN], const uint8_t addr[
     static const uint8_t plaintext_prefix[16] = {0};
     uint8_t plaintext[16];
     uint8_t ciphertext[16];
-    mbedtls_aes_context aes;
 
     memcpy(plaintext, plaintext_prefix, sizeof(plaintext));
     plaintext[13] = addr[5];
     plaintext[14] = addr[4];
     plaintext[15] = addr[3];
 
-    mbedtls_aes_init(&aes);
-    int rc = mbedtls_aes_setkey_enc(&aes, key, 128);
-    if (rc == 0) {
-        rc = mbedtls_aes_crypt_ecb(&aes, MBEDTLS_AES_ENCRYPT, plaintext, ciphertext);
-    }
-    mbedtls_aes_free(&aes);
+    psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+    psa_key_id_t key_id = PSA_KEY_ID_NULL;
+    psa_set_key_usage_flags(&attributes, PSA_KEY_USAGE_ENCRYPT);
+    psa_set_key_algorithm(&attributes, PSA_ALG_ECB_NO_PADDING);
+    psa_set_key_type(&attributes, PSA_KEY_TYPE_AES);
+    psa_set_key_bits(&attributes, 128);
 
-    return rc == 0 &&
+    psa_status_t status = psa_import_key(&attributes, key, IRK_LEN, &key_id);
+    psa_reset_key_attributes(&attributes);
+    if (status != PSA_SUCCESS) {
+        return false;
+    }
+
+    size_t output_len = 0;
+    status = psa_cipher_encrypt(key_id, PSA_ALG_ECB_NO_PADDING,
+                                plaintext, sizeof(plaintext),
+                                ciphertext, sizeof(ciphertext), &output_len);
+    (void)psa_destroy_key(key_id);
+
+    return status == PSA_SUCCESS && output_len == sizeof(ciphertext) &&
            ciphertext[13] == addr[2] &&
            ciphertext[14] == addr[1] &&
            ciphertext[15] == addr[0];
@@ -184,6 +199,12 @@ static bool irk_matches_address(const uint8_t addr[6])
         }
     }
     return false;
+}
+
+static bool address_matches_saved_irk(const ble_addr_t *addr)
+{
+    return is_resolvable_private_address(addr) &&
+           irk_matches_address(addr->val);
 }
 
 static void load_bonded_peer_identity_addresses(void)
@@ -378,6 +399,89 @@ static void update_owner_proximity(int8_t rssi, int64_t now_us)
     }
 }
 
+static int configure_pairing_adv_fields(void)
+{
+    struct ble_hs_adv_fields fields = {0};
+    static const ble_uuid16_t hid_uuids[] = {BLE_UUID16_INIT(0x1812)};
+
+    fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
+    fields.uuids16 = (ble_uuid16_t *)hid_uuids;
+    fields.num_uuids16 = 1;
+    fields.uuids16_is_complete = 1;
+    fields.appearance = 0x03C0;
+    fields.appearance_is_present = 1;
+    fields.name = (uint8_t *)PAIRING_DEVICE_NAME;
+    fields.name_len = (uint8_t)strlen(PAIRING_DEVICE_NAME);
+    fields.name_is_complete = 1;
+    return ble_gap_adv_set_fields(&fields);
+}
+
+static void start_background_adv_if_needed(void)
+{
+    bool host_synced;
+    bool scan_enabled;
+    bool pairing;
+    uint8_t bonded_count;
+    uint16_t owner_conn_handle;
+
+    portENTER_CRITICAL(&s_ble_lock);
+    host_synced = s_host_synced;
+    scan_enabled = s_scan_enabled;
+    pairing = s_pairing;
+    bonded_count = s_bonded_count;
+    owner_conn_handle = s_owner_conn_handle;
+    portEXIT_CRITICAL(&s_ble_lock);
+
+    if (!host_synced || !scan_enabled || pairing || bonded_count == 0 ||
+        owner_conn_handle != BLE_HS_CONN_HANDLE_NONE || ble_gap_adv_active()) {
+        return;
+    }
+
+    int rc = configure_pairing_adv_fields();
+    if (rc != 0) {
+        ESP_LOGW(TAG, "Background advertisement fields failed: rc=%d", rc);
+        return;
+    }
+
+    struct ble_gap_adv_params adv_params = {
+        .conn_mode = BLE_GAP_CONN_MODE_UND,
+        .disc_mode = BLE_GAP_DISC_MODE_GEN,
+        .itvl_min = 160,
+        .itvl_max = 240,
+    };
+    rc = ble_gap_adv_start(s_own_addr_type, NULL, BLE_HS_FOREVER, &adv_params,
+                           ble_gap_event_cb, NULL);
+    if (rc == BLE_HS_EALREADY) {
+        return;
+    }
+    if (rc != 0) {
+        ESP_LOGW(TAG, "Background advertisement start failed: rc=%d", rc);
+        return;
+    }
+    ESP_LOGI(TAG, "Background HID reconnect advertisement started");
+}
+
+static void owner_rssi_timer_cb(void *arg)
+{
+    (void)arg;
+
+    bool scan_enabled;
+    uint16_t conn_handle;
+    portENTER_CRITICAL(&s_ble_lock);
+    scan_enabled = s_scan_enabled;
+    conn_handle = s_owner_conn_handle;
+    portEXIT_CRITICAL(&s_ble_lock);
+
+    if (!scan_enabled || conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+        return;
+    }
+
+    int8_t rssi;
+    if (ble_gap_conn_rssi(conn_handle, &rssi) == 0) {
+        update_owner_proximity(rssi, esp_timer_get_time());
+    }
+}
+
 static void process_beacon_fallback(const struct ble_gap_event *event, int64_t now_us)
 {
     uint8_t count;
@@ -494,13 +598,13 @@ static const struct ble_gatt_svc_def s_pairing_services[] = {
     {0},
 };
 
-static void handle_encryption_change(uint16_t conn_handle)
+static bool handle_encryption_change(uint16_t conn_handle)
 {
     struct ble_gap_conn_desc desc;
     int rc = ble_gap_conn_find(conn_handle, &desc);
     if (rc != 0) {
         ESP_LOGW(TAG, "Encrypted connection lookup failed: rc=%d", rc);
-        return;
+        return false;
     }
     remember_peer_identity_address(&desc.peer_id_addr);
 
@@ -512,11 +616,11 @@ static void handle_encryption_change(uint16_t conn_handle)
     rc = ble_store_read_peer_sec(&key_sec, &value_sec);
     if (rc != 0) {
         ESP_LOGW(TAG, "Peer security record lookup failed: rc=%d", rc);
-        return;
+        return false;
     }
     if (!value_sec.irk_present) {
         ESP_LOGW(TAG, "Peer bonded without an identity resolving key");
-        return;
+        return false;
     }
 
     esp_err_t err = save_peer_irk(value_sec.irk);
@@ -530,9 +634,8 @@ static void handle_encryption_change(uint16_t conn_handle)
     } else {
         ESP_LOGE(TAG, "Failed to persist iPhone IRK: %s", esp_err_to_name(err));
     }
+    return err == ESP_OK;
 }
-
-static esp_err_t start_ble_scan(void);
 
 static void restart_scan_if_needed(void)
 {
@@ -564,6 +667,7 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
             portENTER_CRITICAL(&s_ble_lock);
             pairing = s_pairing;
             portEXIT_CRITICAL(&s_ble_lock);
+
             if (pairing) {
                 int rc = ble_gap_security_initiate(event->connect.conn_handle);
                 if (rc != 0 && rc != BLE_HS_EALREADY) {
@@ -572,17 +676,36 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
             } else {
                 struct ble_gap_conn_desc desc;
                 int rc = ble_gap_conn_find(event->connect.conn_handle, &desc);
-                if (rc == 0 &&
-                    peer_identity_matches_address(desc.peer_id_addr.val)) {
+                bool matched =
+                    rc == 0 &&
+                    (peer_identity_matches_address(desc.peer_id_addr.val) ||
+                     address_matches_saved_irk(&desc.peer_ota_addr));
+
+                if (matched) {
+                    portENTER_CRITICAL(&s_ble_lock);
+                    s_owner_conn_handle = event->connect.conn_handle;
+                    portEXIT_CRITICAL(&s_ble_lock);
+
+                    rc = ble_gap_security_initiate(event->connect.conn_handle);
+                    if (rc != 0 && rc != BLE_HS_EALREADY) {
+                        ESP_LOGW(TAG, "Owner security initiation failed: rc=%d", rc);
+                    }
+
                     int8_t rssi;
                     rc = ble_gap_conn_rssi(event->connect.conn_handle, &rssi);
                     if (rc == 0) {
                         update_owner_proximity(rssi, esp_timer_get_time());
                     }
+                    if (!ble_gap_disc_active()) {
+                        (void)start_ble_scan();
+                    }
+                    ESP_LOGI(TAG, "Bonded owner reconnected (handle=%u)",
+                             (unsigned)event->connect.conn_handle);
+                } else {
                     rc = ble_gap_terminate(event->connect.conn_handle,
                                            BLE_ERR_REM_USER_CONN_TERM);
                     if (rc != 0) {
-                        ESP_LOGW(TAG, "Reconnect terminate failed: rc=%d", rc);
+                        ESP_LOGW(TAG, "Unknown central terminate failed: rc=%d", rc);
                     }
                 }
             }
@@ -590,17 +713,19 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
             portENTER_CRITICAL(&s_ble_lock);
             s_pairing = false;
             portEXIT_CRITICAL(&s_ble_lock);
+            start_background_adv_if_needed();
         }
         return 0;
 
     case BLE_GAP_EVENT_DISCONNECT:
         portENTER_CRITICAL(&s_ble_lock);
         s_pairing = false;
-        portEXIT_CRITICAL(&s_ble_lock);
-        if (ble_gap_adv_active()) {
-            (void)ble_gap_adv_stop();
+        if (event->disconnect.conn.conn_handle == s_owner_conn_handle) {
+            s_owner_conn_handle = BLE_HS_CONN_HANDLE_NONE;
         }
+        portEXIT_CRITICAL(&s_ble_lock);
         restart_scan_if_needed();
+        start_background_adv_if_needed();
         return 0;
 
     case BLE_GAP_EVENT_ADV_COMPLETE:
@@ -608,14 +733,34 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
         s_pairing = false;
         portEXIT_CRITICAL(&s_ble_lock);
         restart_scan_if_needed();
+        start_background_adv_if_needed();
         return 0;
 
     case BLE_GAP_EVENT_ENC_CHANGE:
         if (event->enc_change.status == 0) {
-            handle_encryption_change(event->enc_change.conn_handle);
+            bool pairing;
             portENTER_CRITICAL(&s_ble_lock);
-            s_pairing = false;
+            pairing = s_pairing;
             portEXIT_CRITICAL(&s_ble_lock);
+
+            if (pairing) {
+                bool saved = handle_encryption_change(event->enc_change.conn_handle);
+                portENTER_CRITICAL(&s_ble_lock);
+                s_pairing = false;
+                portEXIT_CRITICAL(&s_ble_lock);
+                if (saved) {
+                    start_background_adv_if_needed();
+                }
+            } else {
+                portENTER_CRITICAL(&s_ble_lock);
+                s_owner_conn_handle = event->enc_change.conn_handle;
+                portEXIT_CRITICAL(&s_ble_lock);
+
+                int8_t rssi;
+                if (ble_gap_conn_rssi(event->enc_change.conn_handle, &rssi) == 0) {
+                    update_owner_proximity(rssi, esp_timer_get_time());
+                }
+            }
         } else {
             ESP_LOGW(TAG, "Encryption change failed: status=%d",
                      event->enc_change.status);
@@ -640,8 +785,8 @@ static esp_err_t start_ble_scan(void)
     }
 
     struct ble_gap_disc_params disc_params = {
-        .itvl = 320,    /* 200 ms */
-        .window = 24,   /* 15 ms for Wi-Fi SoftAP coexistence */
+        .itvl = 240,    /* 150 ms */
+        .window = 72,   /* 45 ms (30% scan duty cycle for smooth Wi-Fi STA coex) */
         .filter_policy = 0,
         .limited = 0,
         .passive = 1,
@@ -670,6 +815,7 @@ static void ble_on_reset(int reason)
     s_pairing = false;
     s_ble_verified = false;
     s_last_seen_us = 0;
+    s_owner_conn_handle = BLE_HS_CONN_HANDLE_NONE;
     portEXIT_CRITICAL(&s_ble_lock);
     ESP_LOGW(TAG, "NimBLE reset, reason=%d", reason);
 }
@@ -688,6 +834,7 @@ static void ble_on_sync(void)
     s_host_synced = true;
     portEXIT_CRITICAL(&s_ble_lock);
     (void)start_ble_scan();
+    start_background_adv_if_needed();
 }
 
 static void nimble_host_task(void *param)
@@ -713,7 +860,30 @@ esp_err_t ble_ibeacon_scan_init(void)
         return ESP_ERR_NO_MEM;
     }
 
-    esp_err_t err = load_irks_from_nvs();
+    esp_timer_create_args_t rssi_timer_args = {
+        .callback = owner_rssi_timer_cb,
+        .arg = NULL,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "ble_owner_rssi",
+    };
+    esp_err_t err = esp_timer_create(&rssi_timer_args, &s_owner_rssi_timer);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Owner RSSI timer creation failed: %s", esp_err_to_name(err));
+        vSemaphoreDelete(s_bond_lock);
+        s_bond_lock = NULL;
+        return err;
+    }
+    err = esp_timer_start_periodic(s_owner_rssi_timer, 300 * 1000);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Owner RSSI timer start failed: %s", esp_err_to_name(err));
+        esp_timer_delete(s_owner_rssi_timer);
+        s_owner_rssi_timer = NULL;
+        vSemaphoreDelete(s_bond_lock);
+        s_bond_lock = NULL;
+        return err;
+    }
+
+    err = load_irks_from_nvs();
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "IRK load failed: %s", esp_err_to_name(err));
     }
@@ -725,6 +895,9 @@ esp_err_t ble_ibeacon_scan_init(void)
     err = nimble_port_init();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "nimble_port_init failed: %s", esp_err_to_name(err));
+        esp_timer_stop(s_owner_rssi_timer);
+        esp_timer_delete(s_owner_rssi_timer);
+        s_owner_rssi_timer = NULL;
         vSemaphoreDelete(s_bond_lock);
         s_bond_lock = NULL;
         return err;
@@ -753,6 +926,11 @@ esp_err_t ble_ibeacon_scan_init(void)
     }
     if (rc != 0) {
         ESP_LOGE(TAG, "Pairing GATT/name initialization failed: rc=%d", rc);
+        esp_timer_stop(s_owner_rssi_timer);
+        esp_timer_delete(s_owner_rssi_timer);
+        s_owner_rssi_timer = NULL;
+        vSemaphoreDelete(s_bond_lock);
+        s_bond_lock = NULL;
         return ESP_FAIL;
     }
 
@@ -791,23 +969,38 @@ void ble_ibeacon_clear(void)
 esp_err_t ble_ibeacon_set_enabled(bool enabled)
 {
     bool host_synced;
+    uint16_t owner_conn_handle = BLE_HS_CONN_HANDLE_NONE;
     portENTER_CRITICAL(&s_ble_lock);
     s_scan_enabled = enabled;
     if (!enabled) {
         s_ble_verified = false;
         s_last_seen_us = 0;
         s_pairing = false;
+        owner_conn_handle = s_owner_conn_handle;
+        s_owner_conn_handle = BLE_HS_CONN_HANDLE_NONE;
     }
     host_synced = s_host_synced;
     portEXIT_CRITICAL(&s_ble_lock);
 
     if (!enabled) {
+        if (!host_synced) {
+            ESP_LOGI(TAG, "NimBLE BLE scanning and pairing disabled");
+            return ESP_OK;
+        }
+
+        if (owner_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+            int rc = ble_gap_terminate(owner_conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+            if (rc != 0 && rc != BLE_HS_ENOTCONN && rc != BLE_HS_EALREADY) {
+                ESP_LOGW(TAG, "Owner disconnect failed: rc=%d", rc);
+            }
+        }
+
         int rc = ble_gap_disc_cancel();
         if (rc != 0 && rc != BLE_HS_EALREADY) {
             ESP_LOGW(TAG, "ble_gap_disc_cancel failed: rc=%d", rc);
             return ESP_FAIL;
         }
-        if (host_synced && ble_gap_adv_active()) {
+        if (ble_gap_adv_active()) {
             rc = ble_gap_adv_stop();
             if (rc != 0 && rc != BLE_HS_EALREADY) {
                 ESP_LOGW(TAG, "ble_gap_adv_stop failed: rc=%d", rc);
@@ -822,7 +1015,9 @@ esp_err_t ble_ibeacon_set_enabled(bool enabled)
     if (!host_synced) {
         return ESP_OK;
     }
-    return start_ble_scan();
+    esp_err_t err = start_ble_scan();
+    start_background_adv_if_needed();
+    return err;
 }
 
 esp_err_t ble_ibeacon_start_pairing(uint32_t duration_sec)
@@ -841,18 +1036,15 @@ esp_err_t ble_ibeacon_start_pairing(uint32_t duration_sec)
         return ESP_OK;
     }
 
-    struct ble_hs_adv_fields fields = {0};
-    static const ble_uuid16_t hid_uuids[] = {BLE_UUID16_INIT(0x1812)};
-    fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
-    fields.uuids16 = (ble_uuid16_t *)hid_uuids;
-    fields.num_uuids16 = 1;
-    fields.uuids16_is_complete = 1;
-    fields.appearance = 0x03C0;
-    fields.appearance_is_present = 1;
-    fields.name = (uint8_t *)PAIRING_DEVICE_NAME;
-    fields.name_len = (uint8_t)strlen(PAIRING_DEVICE_NAME);
-    fields.name_is_complete = 1;
-    int rc = ble_gap_adv_set_fields(&fields);
+    if (ble_gap_adv_active()) {
+        int rc = ble_gap_adv_stop();
+        if (rc != 0 && rc != BLE_HS_EALREADY) {
+            ESP_LOGE(TAG, "Background advertisement stop failed: rc=%d", rc);
+            return ESP_FAIL;
+        }
+    }
+
+    int rc = configure_pairing_adv_fields();
     if (rc != 0) {
         ESP_LOGE(TAG, "Pairing advertisement fields failed: rc=%d", rc);
         return ESP_FAIL;
@@ -880,6 +1072,7 @@ esp_err_t ble_ibeacon_start_pairing(uint32_t duration_sec)
         s_pairing = false;
         portEXIT_CRITICAL(&s_ble_lock);
         ESP_LOGE(TAG, "Pairing advertisement start failed: rc=%d", rc);
+        start_background_adv_if_needed();
         return ESP_FAIL;
     }
 
@@ -899,14 +1092,27 @@ esp_err_t ble_ibeacon_clear_bonds(void)
     s_pairing = false;
     s_ble_verified = false;
     s_last_seen_us = 0;
+    uint16_t owner_conn_handle = s_owner_conn_handle;
+    s_owner_conn_handle = BLE_HS_CONN_HANDLE_NONE;
     portEXIT_CRITICAL(&s_ble_lock);
 
     bool synced;
     portENTER_CRITICAL(&s_ble_lock);
     synced = s_host_synced;
     portEXIT_CRITICAL(&s_ble_lock);
-    if (synced && ble_gap_adv_active()) {
-        (void)ble_gap_adv_stop();
+    if (synced) {
+        if (owner_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+            int rc = ble_gap_terminate(owner_conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+            if (rc != 0 && rc != BLE_HS_ENOTCONN && rc != BLE_HS_EALREADY) {
+                ESP_LOGW(TAG, "Owner disconnect during bond clear failed: rc=%d", rc);
+            }
+        }
+        if (ble_gap_adv_active()) {
+            int rc = ble_gap_adv_stop();
+            if (rc != 0 && rc != BLE_HS_EALREADY) {
+                ESP_LOGW(TAG, "Advertisement stop during bond clear failed: rc=%d", rc);
+            }
+        }
     }
 
     if (xSemaphoreTake(s_bond_lock, pdMS_TO_TICKS(1000)) != pdTRUE) {
@@ -928,6 +1134,9 @@ esp_err_t ble_ibeacon_clear_bonds(void)
     }
 
     int rc = ble_store_clear();
+    if (synced && ble_gap_adv_active()) {
+        (void)ble_gap_adv_stop();
+    }
     if (rc != 0) {
         ESP_LOGW(TAG, "NimBLE bond store clear failed: rc=%d", rc);
         return ESP_FAIL;
@@ -1008,4 +1217,13 @@ bool ble_ibeacon_is_pairing(void)
     pairing = s_pairing;
     portEXIT_CRITICAL(&s_ble_lock);
     return pairing;
+}
+
+bool ble_ibeacon_is_connected(void)
+{
+    bool connected;
+    portENTER_CRITICAL(&s_ble_lock);
+    connected = s_owner_conn_handle != BLE_HS_CONN_HANDLE_NONE;
+    portEXIT_CRITICAL(&s_ble_lock);
+    return connected;
 }

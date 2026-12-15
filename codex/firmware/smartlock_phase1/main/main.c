@@ -1,5 +1,6 @@
 #include "ble_ibeacon_scan.h"
 #include "camera_ctrl.h"
+#include "cloud_client.h"
 #include "face_hook.h"
 #include "face_recog.h"
 #include "servo_ctrl.h"
@@ -7,6 +8,7 @@
 #include "web_preview.h"
 
 #include "esp_err.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "driver/gpio.h"
@@ -111,6 +113,11 @@ static void smartlock_control_task(void *arg)
 #endif
 
     while (1) {
+        if (servo_ctrl_consume_unlock_request()) {
+            ESP_LOGI(TAG, "Remote unlock request accepted");
+            servo_ctrl_trigger_unlock();
+        }
+
         bool face_ok = face_hook_is_verified();
         bool ble_ok = ble_ibeacon_is_valid((uint32_t)CONFIG_SMARTLOCK_BLE_WINDOW_SEC);
 
@@ -175,6 +182,11 @@ void app_main(void)
         ESP_LOGE(TAG, "Camera web preview failed to start: %s", esp_err_to_name(web_err));
     }
 
+    esp_err_t cloud_err = cloud_client_start();
+    if (cloud_err != ESP_OK) {
+        ESP_LOGW(TAG, "Cloud client failed to start: %s", esp_err_to_name(cloud_err));
+    }
+
     esp_err_t usb_err = usb_preview_start();
     if (usb_err != ESP_OK) {
         ESP_LOGE(TAG, "USB camera preview failed to start: %s", esp_err_to_name(usb_err));
@@ -183,4 +195,7 @@ void app_main(void)
     if (xTaskCreate(smartlock_control_task, "smartlock_ctrl", 4096, NULL, 5, NULL) != pdPASS) {
         ESP_LOGE(TAG, "Failed to create control task (internal RAM exhausted)");
     }
+    ESP_LOGI(TAG, "Startup complete: free internal RAM=%u bytes, free PSRAM=%u bytes",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
 }

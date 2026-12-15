@@ -15,6 +15,11 @@ extern "C" {
 esp_err_t camera_ctrl_init(void);
 
 /**
+ * @brief Deinitialize, pulse the camera reset pin, and reinitialize the sensor.
+ */
+esp_err_t camera_ctrl_hard_reset(void);
+
+/**
  * @brief Apply a live camera tuning preset.
  *
  * @param[in] preset Preset index from 0 to 3

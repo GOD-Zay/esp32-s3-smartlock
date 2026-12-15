@@ -8,12 +8,14 @@
 
 #include "ble_ibeacon_scan.h"
 #include "camera_ctrl.h"
+#include "cloud_client.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_spiffs.h"
 #include "esp_timer.h"
 #include "face_hook.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "human_face_detect.hpp"
@@ -92,8 +94,10 @@ static void face_recog_task(void *arg)
     ESP_LOGI(TAG, "Face recognition task started on core %d", FACE_TASK_CORE);
 
     while (true) {
-        const int poll_ms = web_preview_has_client() ? FACE_STREAM_POLL_MS
-                                                     : face_poll_interval_ms();
+        const int poll_ms =
+            (web_preview_has_client() || cloud_client_is_streaming())
+                ? FACE_STREAM_POLL_MS
+                : face_poll_interval_ms();
         if (face_recog_enrolled_count() <= 0) {
             vTaskDelay(pdMS_TO_TICKS(poll_ms));
             continue;
@@ -207,8 +211,9 @@ extern "C" esp_err_t face_recog_init(void)
     s_enrolled_count = s_recognizer->get_num_feats();
     s_initialized = true;
 
-    if (xTaskCreatePinnedToCore(face_recog_task, "face_recog", FACE_TASK_STACK, NULL,
-                                FACE_TASK_PRIORITY, NULL, FACE_TASK_CORE) != pdPASS) {
+    if (xTaskCreatePinnedToCoreWithCaps(face_recog_task, "face_recog", FACE_TASK_STACK, NULL,
+                                        FACE_TASK_PRIORITY, NULL, FACE_TASK_CORE,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         s_initialized = false;
         return ESP_ERR_NO_MEM;
     }

@@ -63,6 +63,11 @@ int8_t ble_ibeacon_get_last_rssi(void);
  */
 bool ble_ibeacon_is_pairing(void);
 
+/**
+ * @brief Return true while a bonded owner connection is active.
+ */
+bool ble_ibeacon_is_connected(void);
+
 #ifdef __cplusplus
 }
 #endif

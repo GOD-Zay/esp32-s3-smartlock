@@ -5,6 +5,7 @@
 #include "driver/ledc.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/portmacro.h"
 #include "freertos/task.h"
 #include "nvs.h"
 #include "sdkconfig.h"
@@ -24,6 +25,8 @@ static const char *TAG = "servo_ctrl";
 #define SERVO_NVS_PRESS_KEY   "press_deg"
 
 static int32_t s_press_angle = CONFIG_SMARTLOCK_SERVO_PRESS_ANGLE;
+static portMUX_TYPE s_unlock_request_lock = portMUX_INITIALIZER_UNLOCKED;
+static bool s_unlock_requested;
 
 static int clamp_press_angle(int angle)
 {
@@ -173,6 +176,22 @@ esp_err_t servo_ctrl_set_press_angle(int angle_deg)
 int servo_ctrl_get_press_angle(void)
 {
     return (int)s_press_angle;
+}
+
+void servo_ctrl_request_unlock(void)
+{
+    portENTER_CRITICAL(&s_unlock_request_lock);
+    s_unlock_requested = true;
+    portEXIT_CRITICAL(&s_unlock_request_lock);
+}
+
+bool servo_ctrl_consume_unlock_request(void)
+{
+    portENTER_CRITICAL(&s_unlock_request_lock);
+    bool requested = s_unlock_requested;
+    s_unlock_requested = false;
+    portEXIT_CRITICAL(&s_unlock_request_lock);
+    return requested;
 }
 
 void servo_ctrl_trigger_unlock(void)
