@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-ESP32-S3 SmartLock Lightweight Cloud Gateway & Trusted-Bookmark PWA Web UI.
+ESP32-S3 SmartLock Hardened Cloud Gateway & Trusted-Bookmark PWA Web UI.
 Compatible with Python 3.6+ standard library (zero third-party dependencies).
-All secrets are loaded from environment variables (/etc/smartlock-cloud.env).
+
+Security layers:
+1. Stealth entry path (/gate-<SMARTLOCK_GATE_SLUG>): unauthenticated probes to / or /login get a blank 404.
+2. Challenge-Response authentication (pure-JS SHA-256 + HMAC-SHA256): plaintext passwords & PINs never cross the wire.
+3. Per-IP progressive brute-force ban: 3 failures -> 15 min ban; 5+ failures -> 24 hour ban.
+4. Independent 4-8 digit numeric Unlock PIN required for remote unlock actions, changeable online in Web UI.
 """
 
 import asyncio
@@ -12,6 +17,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import struct
 import time
@@ -20,35 +26,53 @@ from urllib.parse import parse_qs, urlparse
 PORT = int(os.environ.get("SMARTLOCK_PORT", "8780"))
 HOST = os.environ.get("SMARTLOCK_BIND", "0.0.0.0")
 STATE_DIR = os.environ.get("SMARTLOCK_STATE_DIR", "/var/lib/smartlock-cloud")
-STATE_FILE = os.path.join(STATE_DIR, "auth_state.json")
+STATE_FILE = os.path.join(STATE_DIR, "auth_state_v2.json")
 
 DEFAULT_ADMIN_USER = os.environ.get("SMARTLOCK_ADMIN_USER", "admin")
 DEFAULT_ADMIN_PASS = os.environ.get("SMARTLOCK_ADMIN_PASS", "")
+DEFAULT_UNLOCK_PIN = os.environ.get("SMARTLOCK_UNLOCK_PIN", "")
+GATE_SLUG = os.environ.get("SMARTLOCK_GATE_SLUG", "")
 DEVICE_KEY = os.environ.get("SMARTLOCK_DEVICE_KEY", "")
 APP_SECRET = os.environ.get("SMARTLOCK_APP_SECRET", "")
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 TRUST_TTL_SEC = 365 * 24 * 3600
-LOCKOUT_FAILS = 5
-LOCKOUT_SEC = 30
+CHALLENGE_TTL_SEC = 90
+SHORT_BAN_FAILS = 3
+SHORT_BAN_SEC = 15 * 60
+LONG_BAN_FAILS = 5
+LONG_BAN_SEC = 24 * 3600
+
+PIN_PROTECTED_CMDS = ("unlock", "servo_test", "face_verify")
 
 
-def hash_password(password, salt):
-    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 60000)
-    return dk.hex()
+def derive_login_key(user, password):
+    raw = "smartlock-v2:{}:{}".format(user.strip(), password).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
 
-class AuthStore:
+def derive_pin_key(pin):
+    raw = "smartlock-pin:{}".format(pin.strip()).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def hmac_hex(key_str, msg_str):
+    return hmac.new(key_str.encode("utf-8"), msg_str.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+class SecurityStore:
     def __init__(self):
         os.makedirs(STATE_DIR, exist_ok=True)
         self.user = DEFAULT_ADMIN_USER
-        self.salt = secrets.token_hex(16)
         init_pw = DEFAULT_ADMIN_PASS if DEFAULT_ADMIN_PASS and DEFAULT_ADMIN_PASS != "***" else secrets.token_hex(12)
-        self.pw_hash = hash_password(init_pw, self.salt)
+        init_pin = DEFAULT_UNLOCK_PIN if DEFAULT_UNLOCK_PIN and DEFAULT_UNLOCK_PIN != "***" else "000000"
+        self.login_key = derive_login_key(self.user, init_pw)
+        self.pin_key = derive_pin_key(init_pin)
+        self.pin_len = len(init_pin)
         self.secret = APP_SECRET if APP_SECRET and APP_SECRET != "***" else secrets.token_hex(32)
         self.token_version = 1
-        self.fail_count = 0
-        self.lockout_until = 0.0
+        self.ip_records = {}  # ip -> {"fails": int, "ban_until": float, "last_fail": float}
+        self.challenges = {}  # nonce -> expire_ts
         self._load_or_init()
 
     def _load_or_init(self):
@@ -57,8 +81,9 @@ class AuthStore:
                 with open(STATE_FILE, "r", encoding="utf-8") as f:
                     data = json.load(f)
                 self.user = data.get("user", self.user)
-                self.salt = data["salt"]
-                self.pw_hash = data["pw_hash"]
+                self.login_key = data["login_key"]
+                self.pin_key = data["pin_key"]
+                self.pin_len = int(data.get("pin_len", 6))
                 self.secret = data.get("secret", self.secret)
                 self.token_version = int(data.get("token_version", 1))
                 return
@@ -72,8 +97,9 @@ class AuthStore:
             json.dump(
                 {
                     "user": self.user,
-                    "salt": self.salt,
-                    "pw_hash": self.pw_hash,
+                    "login_key": self.login_key,
+                    "pin_key": self.pin_key,
+                    "pin_len": self.pin_len,
                     "secret": self.secret,
                     "token_version": self.token_version,
                 },
@@ -82,29 +108,124 @@ class AuthStore:
         os.chmod(tmp, 0o600)
         os.replace(tmp, STATE_FILE)
 
-    def verify_login(self, user, password):
+    def issue_challenge(self):
         now = time.time()
-        if now < self.lockout_until:
-            return False, int(self.lockout_until - now) + 1
+        if len(self.challenges) > 512:
+            expired = [k for k, exp in self.challenges.items() if exp < now]
+            for k in expired:
+                self.challenges.pop(k, None)
+        nonce = secrets.token_hex(16)
+        self.challenges[nonce] = now + CHALLENGE_TTL_SEC
+        return nonce
+
+    def consume_challenge(self, nonce):
+        if not nonce:
+            return False
+        exp = self.challenges.pop(str(nonce), 0.0)
+        return exp >= time.time()
+
+    def check_ip_ban(self, ip):
+        now = time.time()
+        rec = self.ip_records.get(ip)
+        if not rec:
+            return 0
+        if rec["ban_until"] > now:
+            return int(rec["ban_until"] - now) + 1
+        if now - rec["last_fail"] > LONG_BAN_SEC:
+            self.ip_records.pop(ip, None)
+        return 0
+
+    def record_failure(self, ip):
+        now = time.time()
+        rec = self.ip_records.get(ip, {"fails": 0, "ban_until": 0.0, "last_fail": 0.0})
+        rec["fails"] += 1
+        rec["last_fail"] = now
+        ban_sec = 0
+        if rec["fails"] >= LONG_BAN_FAILS:
+            ban_sec = LONG_BAN_SEC
+            rec["ban_until"] = now + ban_sec
+        elif rec["fails"] >= SHORT_BAN_FAILS:
+            ban_sec = SHORT_BAN_SEC
+            rec["ban_until"] = now + ban_sec
+        self.ip_records[ip] = rec
+        return ban_sec
+
+    def clear_failures(self, ip):
+        self.ip_records.pop(ip, None)
+
+    def verify_login_challenge(self, ip, user, nonce, proof):
+        ban = self.check_ip_ban(ip)
+        if ban > 0:
+            return False, ban
+        if not self.consume_challenge(nonce):
+            return False, -1
         ok_user = hmac.compare_digest(user.strip(), self.user)
-        cand_hash = hash_password(password, self.salt)
-        ok_pw = hmac.compare_digest(cand_hash, self.pw_hash)
-        if ok_user and ok_pw:
-            self.fail_count = 0
-            self.lockout_until = 0.0
+        expected_proof = hmac_hex(self.login_key, nonce)
+        ok_proof = hmac.compare_digest(str(proof).lower(), expected_proof.lower())
+        if ok_user and ok_proof:
+            self.clear_failures(ip)
             return True, 0
-        self.fail_count += 1
-        if self.fail_count >= LOCKOUT_FAILS:
-            self.fail_count = 0
-            self.lockout_until = now + LOCKOUT_SEC
-            return False, LOCKOUT_SEC
-        return False, 0
+        ban_sec = self.record_failure(ip)
+        return False, ban_sec
+
+    def verify_pin_challenge(self, ip, cmd_name, nonce, pin_proof):
+        ban = self.check_ip_ban(ip)
+        if ban > 0:
+            return False, "尝试错误过多，当前 IP 已封禁 {} 分钟".format((ban + 59) // 60)
+        if not self.consume_challenge(nonce):
+            return False, "安全校验令牌已过期，请重试"
+        expected = hmac_hex(self.pin_key, "{}:{}".format(nonce, cmd_name))
+        if hmac.compare_digest(str(pin_proof).lower(), expected.lower()):
+            self.clear_failures(ip)
+            return True, ""
+        ban_sec = self.record_failure(ip)
+        if ban_sec >= LONG_BAN_SEC:
+            return False, "开锁 PIN 错误次数过多，该 IP 已被封禁 24 小时"
+        elif ban_sec > 0:
+            return False, "开锁 PIN 错误达 3 次，该 IP 已临时锁定 15 分钟"
+        return False, "开锁数字 PIN 码错误"
+
+    def change_password_hashed(self, ip, nonce, old_proof, new_login_key):
+        ban = self.check_ip_ban(ip)
+        if ban > 0:
+            return False, "当前 IP 已锁定，请稍后再试"
+        if not self.consume_challenge(nonce):
+            return False, "校验超时，请重试"
+        if not re.fullmatch(r"[0-9a-f]{64}", str(new_login_key).lower()):
+            return False, "新密钥格式无效"
+        expected = hmac_hex(self.login_key, "chg_pwd:" + nonce)
+        if not hmac.compare_digest(str(old_proof).lower(), expected.lower()):
+            self.record_failure(ip)
+            return False, "原管理密码错误"
+        self.clear_failures(ip)
+        self.login_key = new_login_key.lower()
+        self.token_version += 1
+        self._save()
+        return True, ""
+
+    def change_pin_hashed(self, ip, nonce, old_pin_proof, new_pin_key, new_pin_len):
+        ban = self.check_ip_ban(ip)
+        if ban > 0:
+            return False, "当前 IP 已锁定，请稍后再试"
+        if not self.consume_challenge(nonce):
+            return False, "校验超时，请重试"
+        if not re.fullmatch(r"[0-9a-f]{64}", str(new_pin_key).lower()) or not (4 <= int(new_pin_len) <= 8):
+            return False, "新 PIN 码必须为 4~8 位纯数字"
+        expected = hmac_hex(self.pin_key, "chg_pin:" + nonce)
+        if not hmac.compare_digest(str(old_pin_proof).lower(), expected.lower()):
+            self.record_failure(ip)
+            return False, "原开锁 PIN 码错误"
+        self.clear_failures(ip)
+        self.pin_key = new_pin_key.lower()
+        self.pin_len = int(new_pin_len)
+        self._save()
+        return True, ""
 
     def issue_token(self, ttl_sec=TRUST_TTL_SEC):
         exp = int(time.time()) + ttl_sec
         nonce = secrets.token_hex(8)
         payload = "{}.{}.{}".format(self.token_version, exp, nonce)
-        sig = hmac.new(self.secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+        sig = hmac_hex(self.secret, payload)
         return "{}.{}".format(payload, sig)
 
     def check_token(self, token):
@@ -122,27 +243,73 @@ class AuthStore:
         if ver != self.token_version or exp < int(time.time()):
             return False
         payload = "{}.{}.{}".format(ver_s, exp_s, nonce)
-        expected = hmac.new(self.secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
-        return hmac.compare_digest(sig, expected)
-
-    def change_password(self, old_pass, new_pass):
-        if len(new_pass) < 6 or len(new_pass) > 63:
-            return False
-        cand = hash_password(old_pass, self.salt)
-        if not hmac.compare_digest(cand, self.pw_hash):
-            return False
-        self.salt = secrets.token_hex(16)
-        self.pw_hash = hash_password(new_pass, self.salt)
-        self.token_version += 1
-        self._save()
-        return True
+        return hmac.compare_digest(sig, hmac_hex(self.secret, payload))
 
     def revoke_all_devices(self):
         self.token_version += 1
         self._save()
 
 
-AUTH = AuthStore()
+SEC = SecurityStore()
+
+# Compact pure-JS SHA-256 + HMAC-SHA256 so HTTP (non-HTTPS) browsers have full crypto without WebCrypto restrictions
+JS_CRYPTO_SNIPPET = r"""
+function utf8Bytes(s){return Array.from(new TextEncoder().encode(s));}
+function sha256Bytes(msgBytes){
+  const K=[0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+  0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+  0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+  0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+  0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+  0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+  0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+  0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+  let H=[0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+  const l=msgBytes.length,bitLen=l*8;
+  const b=msgBytes.slice();b.push(0x80);
+  while((b.length%64)!==56)b.push(0);
+  const hi=Math.floor(bitLen/0x100000000),lo=bitLen>>>0;
+  b.push((hi>>>24)&255,(hi>>>16)&255,(hi>>>8)&255,hi&255,(lo>>>24)&255,(lo>>>16)&255,(lo>>>8)&255,lo&255);
+  const W=new Int32Array(64);
+  const rotr=(x,n)=>(x>>>n)|(x<<(32-n));
+  for(let i=0;i<b.length;i+=64){
+    for(let t=0;t<16;t++)W[t]=(b[i+t*4]<<24)|(b[i+t*4+1]<<16)|(b[i+t*4+2]<<8)|b[i+t*4+3];
+    for(let t=16;t<64;t++){
+      const s0=rotr(W[t-15],7)^rotr(W[t-15],18)^(W[t-15]>>>3);
+      const s1=rotr(W[t-2],17)^rotr(W[t-2],19)^(W[t-2]>>>10);
+      W[t]=(W[t-16]+s0+W[t-7]+s1)|0;
+    }
+    let [a,bb,c,d,e,f,g,h]=H;
+    for(let t=0;t<64;t++){
+      const S1=rotr(e,6)^rotr(e,11)^rotr(e,25),ch=(e&f)^((~e)&g);
+      const T1=(h+S1+ch+K[t]+W[t])|0;
+      const S0=rotr(a,2)^rotr(a,13)^rotr(a,22),maj=(a&bb)^(a&c)^(bb&c);
+      const T2=(S0+maj)|0;
+      h=g;g=f;f=e;e=(d+T1)|0;d=c;c=bb;bb=a;a=(T1+T2)|0;
+    }
+    H=[(H[0]+a)|0,(H[1]+bb)|0,(H[2]+c)|0,(H[3]+d)|0,(H[4]+e)|0,(H[5]+f)|0,(H[6]+g)|0,(H[7]+h)|0];
+  }
+  const out=[];
+  for(const v of H)out.push((v>>>24)&255,(v>>>16)&255,(v>>>8)&255,v&255);
+  return out;
+}
+function bytesHex(arr){return arr.map(x=>x.toString(16).padStart(2,'0')).join('');}
+function sha256Hex(str){return bytesHex(sha256Bytes(utf8Bytes(str)));}
+function hmacSha256Hex(keyStr,msgStr){
+  let kb=utf8Bytes(keyStr);
+  if(kb.length>64)kb=sha256Bytes(kb);
+  while(kb.length<64)kb.push(0);
+  const ipad=kb.map(x=>x^0x36),opad=kb.map(x=>x^0x5c);
+  const inner=sha256Bytes(ipad.concat(utf8Bytes(msgStr)));
+  return bytesHex(sha256Bytes(opad.concat(inner)));
+}
+async function getChallenge(){
+  const r=await fetch('/api/challenge',{cache:'no-store'});
+  const d=await r.json();
+  if(!r.ok||!d.nonce)throw new Error(d.message||'获取挑战令牌失败');
+  return d.nonce;
+}
+"""
 
 
 class WSConnection:
@@ -223,20 +390,21 @@ class Hub:
         self.viewers = set()
         self.pending_cmds = {}
         self.cmd_seq = 100
-        self.streaming_Requested = False
+        self.streaming_requested = False
 
     def snapshot_status(self):
         online = self.device_ws is not None and not self.device_ws.closed and (time.time() - self.device_last_seen < 18)
         out = dict(self.device_status)
         out["online"] = online
-        out["last_seen_sec"] = int(time.time() - self.device_last_seen) if self.device_last_seen else -1
+        out["pin_len"] = SEC.pin_len
+        out["admin_user"] = SEC.user
         return out
 
     async def update_stream_demand(self):
         want = any((not v.closed and v.want_video) for v in list(self.viewers))
         if self.device_ws and not self.device_ws.closed:
-            if want != self.streaming_Requested:
-                self.streaming_Requested = want
+            if want != self.streaming_requested:
+                self.streaming_requested = want
                 await self.device_ws.send_json({"cmd": "stream", "on": want})
 
     async def broadcast_status(self):
@@ -302,7 +470,7 @@ LOGIN_HTML = """<!doctype html>
 <meta name="apple-mobile-web-app-title" content="智能门锁">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/icon.svg">
-<title>智能门锁云控制台 · 设备认证</title>
+<title>专属安全入口 · 手机信任绑定</title>
 <style>
 :root{--ink:#172521;--muted:#687772;--line:#d5dfda;--panel:#fff;--accent:#08766d;--accent-dark:#075d57;--danger:#a13e37}
 *{box-sizing:border-box}
@@ -313,7 +481,7 @@ background:linear-gradient(150deg,#dce9e4,#f5f7f5 58%,#e8efec)}
 padding:28px 24px;box-shadow:0 18px 48px rgba(25,55,47,.14)}
 .brand{display:flex;align-items:center;gap:11px;margin-bottom:20px}
 .mark{width:9px;height:31px;border-radius:3px;background:#df8c43;flex:none}
-h1{font-size:20px;margin:0;font-weight:700}
+h1{font-size:19px;margin:0;font-weight:700}
 label.field{display:block;margin:14px 0 6px;color:#40534d;font-size:13px;font-weight:650}
 input[type=text],input[type=password]{width:100%;min-height:48px;border:1px solid #bdcbc5;border-radius:8px;
 padding:11px 13px;background:#fbfdfc;color:var(--ink);font:inherit;font-size:16px}
@@ -327,45 +495,40 @@ button:disabled{opacity:.6;cursor:wait}
 .hint{margin:8px 0 0;color:var(--muted);font-size:12px;line-height:1.6}
 </style></head><body>
 <main class="login">
-<div class="brand"><span class="mark"></span><h1>ESP32 智能门锁云后台</h1></div>
+<div class="brand"><span class="mark"></span><h1>智能门锁 · 私密绑定入口</h1></div>
 <form id="loginForm">
 <label class="field" for="user">管理员账号</label>
-<input id="user" name="user" type="text" value="admin" autocomplete="username" required>
-<label class="field" for="pass">管理密码</label>
-<input id="pass" name="pass" type="password" autocomplete="current-password" required>
+<input id="user" name="user" type="text" autocomplete="username" required placeholder="输入管理员账号">
+<label class="field" for="pass">高强度管理密码</label>
+<input id="pass" name="pass" type="password" autocomplete="current-password" required placeholder="输入管理密码">
 <label class="trust"><input id="trust" type="checkbox" checked> 信任此手机（添加桌面书签 365 天免密直进）</label>
-<button id="submit" type="submit">验证并绑定此手机</button>
+<button id="submit" type="submit">挑战加密认证并绑定此手机</button>
 <p class="error" id="error" role="alert"></p>
-<p class="hint">认证成功后，点击浏览器「分享 → 添加到主屏幕」，以后在桌面点击图标即可直接进入控制，无需切换 Wi-Fi。</p>
+<p class="hint">🔒 已启用 HMAC-SHA256 零明文挑战认证与恶意 IP 24 小时封禁。认证成功后点浏览器「分享 → 添加到主屏幕」即可。</p>
 </form></main>
 <script>
-(async()=>{
-  const saved=localStorage.getItem('sl_trust_token');
-  if(saved){
-    try{
-      const r=await fetch('/api/token_resume',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:saved})});
-      const d=await r.json();
-      if(r.ok&&d.ok){location.replace('/');return;}
-      localStorage.removeItem('sl_trust_token');
-    }catch(_){}
-  }
-})();
+__JS_CRYPTO__
 const form=document.getElementById('loginForm'),submit=document.getElementById('submit'),error=document.getElementById('error');
 form.addEventListener('submit',async e=>{
   e.preventDefault();submit.disabled=true;error.textContent='';
   try{
+    const user=document.getElementById('user').value.trim();
+    const pass=document.getElementById('pass').value;
+    const nonce=await getChallenge();
+    const loginKey=sha256Hex('smartlock-v2:'+user+':'+pass);
+    const proof=hmacSha256Hex(loginKey,nonce);
     const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({user:document.getElementById('user').value,pass:document.getElementById('pass').value,trust:document.getElementById('trust').checked})});
+      body:JSON.stringify({user,nonce,proof,trust:document.getElementById('trust').checked})});
     const d=await r.json();
     if(r.ok&&d.ok){
       if(d.token)localStorage.setItem('sl_trust_token',d.token);
       location.replace('/');return;
     }
-    error.textContent=d.message||'账号或密码错误';
-  }catch(_){error.textContent='无法连接云端服务器，请检查网络'}
+    error.textContent=d.message||'认证失败';
+  }catch(err){error.textContent=err.message||'无法连接云端服务器'}
   finally{submit.disabled=false}
 });
-</script></body></html>"""
+</script></body></html>""".replace("__JS_CRYPTO__", JS_CRYPTO_SNIPPET)
 
 INDEX_HTML = """<!doctype html>
 <html lang="zh-CN"><head>
@@ -430,8 +593,19 @@ button:disabled{opacity:.55;cursor:wait}
 .bookmark-tip{margin-top:11px;background:#e4f1ed;border:1px solid #b8d8cf;color:#15423b;font-size:12.5px;line-height:1.55}
 .toast{position:fixed;left:50%;bottom:max(22px,env(safe-area-inset-bottom));transform:translate(-50%,18px);
 max-width:calc(100% - 32px);padding:11px 16px;border-radius:8px;background:#17332e;color:#fff;font-size:14px;
-box-shadow:0 8px 22px rgba(0,0,0,.22);opacity:0;pointer-events:none;transition:opacity .2s,transform .2s;z-index:99}
+box-shadow:0 8px 22px rgba(0,0,0,.22);opacity:0;pointer-events:none;transition:opacity .2s,transform .2s;z-index:120}
 .toast.show{opacity:1;transform:translate(-50%,0)}.toast.error{background:#87372f}
+.pin-modal{position:fixed;inset:0;background:rgba(12,24,21,.62);display:grid;place-items:center;padding:18px;z-index:100}
+.pin-modal[hidden]{display:none}
+.pin-box{width:min(100%,330px);background:#fff;border-radius:14px;padding:20px 18px;box-shadow:0 20px 50px rgba(0,0,0,.32)}
+.pin-title{margin:0 0 6px;font-size:16px;font-weight:750;text-align:center}
+.pin-sub{margin:0 0 14px;font-size:12.5px;color:var(--muted);text-align:center}
+.pin-dots{display:flex;justify-content:center;gap:10px;margin-bottom:16px}
+.pin-dot{width:14px;height:14px;border-radius:50%;border:2px solid #8da9a0;background:transparent;transition:all .12s}
+.pin-dot.filled{background:var(--accent);border-color:var(--accent);transform:scale(1.08)}
+.pin-pad{display:grid;grid-template-columns:repeat(3,1fr);gap:9px}
+.pin-pad button{min-height:50px;font-size:19px;font-weight:700;border-radius:10px;background:#f5f9f7}
+.pin-pad button:active{background:#dcece7}
 @media(max-width:640px){.grid,.form-row{grid-template-columns:1fr}}
 </style></head><body>
 <header><div class="header-inner">
@@ -439,7 +613,7 @@ box-shadow:0 8px 22px rgba(0,0,0,.22);opacity:0;pointer-events:none;transition:o
 <span class="badge" id="onlineBadge">连接云端中...</span>
 </div></header>
 <main>
-<button class="unlock-hero" id="remoteUnlock">🔓 远程一键开锁</button>
+<button class="unlock-hero" id="remoteUnlock">🔓 远程安全开锁（需 PIN 码）</button>
 
 <section class="viewer">
 <img class="camera" id="live" alt="门外实时画面">
@@ -513,6 +687,13 @@ box-shadow:0 8px 22px rgba(0,0,0,.22);opacity:0;pointer-events:none;transition:o
 <button data-ble-rssi="-85">-85 最大</button>
 </div></section>
 
+<section class="panel security"><h2>远程开锁数字 PIN 码设置（4~8 位纯数字）</h2>
+<form class="form-row" id="pinForm">
+<div class="field"><label>原开锁 PIN 码</label><input id="oldPin" type="password" inputmode="numeric" pattern="[0-9]{4,8}" required placeholder="输入当前PIN码"></div>
+<div class="field"><label>新开锁 PIN 码（4~8位数字）</label><input id="newPin" type="password" inputmode="numeric" pattern="[0-9]{4,8}" minlength="4" maxlength="8" required placeholder="如 6 位数字"></div>
+<button class="primary" type="submit">更新开锁 PIN</button>
+</form></section>
+
 <section class="panel security"><h2>门锁家用 Wi-Fi 设置（当前：<span id="wifiSsid">--</span>）</h2>
 <form class="form-row" id="wifiForm">
 <div class="field"><label>2.4GHz Wi-Fi 名称</label><input id="newSsid" required maxlength="32" placeholder="输入新路由器名称"></div>
@@ -520,11 +701,11 @@ box-shadow:0 8px 22px rgba(0,0,0,.22);opacity:0;pointer-events:none;transition:o
 <button class="primary" type="submit">更新门锁 Wi-Fi</button>
 </form></section>
 
-<section class="panel security"><h2>云端安全与信任设备管理</h2>
+<section class="panel security"><h2>后台主密码与信任手机管理</h2>
 <form class="form-row" id="pwdForm" style="margin-bottom:10px">
 <div class="field"><label>原管理密码</label><input id="oldPass" type="password" required></div>
-<div class="field"><label>新管理密码（6~63位）</label><input id="newPass" type="password" minlength="6" maxlength="63" required></div>
-<button class="primary" type="submit">修改密码</button>
+<div class="field"><label>新管理密码（8~63位）</label><input id="newPass" type="password" minlength="8" maxlength="63" required></div>
+<button class="primary" type="submit">修改主密码</button>
 </form>
 <div class="actions">
 <button class="warm" id="revokeAll">踢出所有已信任手机</button>
@@ -532,14 +713,33 @@ box-shadow:0 8px 22px rgba(0,0,0,.22);opacity:0;pointer-events:none;transition:o
 </div></section>
 
 <section class="panel bookmark-tip">
-<b>📲 手机桌面免密书签用法：</b>在 iPhone Safari 点击底部 <b>分享按钮 → 添加到主屏幕</b>（安卓点浏览器菜单 → 添加到主屏幕）。本机已绑定 365 天免密加密令牌，以后点桌面图标 <b>0 秒直进</b>，无需连门锁热点！
+<b>🛡️ 四重金库防护已启用：</b>陌生人访问服务器根地址一律返回 <code>404</code> 隐藏后台；已绑定手机在浏览器点 <b>分享 → 添加到主屏幕</b> 后，点桌面图标 0 秒直看画面，点远程开锁需验证你的专属数字 PIN 码（连续输错自动封禁攻击 IP 24 小时）。
 </section>
+
+<div class="pin-modal" id="pinModal" hidden>
+  <div class="pin-box">
+    <h3 class="pin-title">输入远程开锁 PIN 码</h3>
+    <p class="pin-sub" id="pinSub">请输入设定的数字安全码确认拉门</p>
+    <div class="pin-dots" id="pinDots"></div>
+    <div class="pin-pad">
+      <button type="button" data-k="1">1</button><button type="button" data-k="2">2</button><button type="button" data-k="3">3</button>
+      <button type="button" data-k="4">4</button><button type="button" data-k="5">5</button><button type="button" data-k="6">6</button>
+      <button type="button" data-k="7">7</button><button type="button" data-k="8">8</button><button type="button" data-k="9">9</button>
+      <button type="button" id="pinCancel" style="font-size:14px;color:var(--muted)">取消</button>
+      <button type="button" data-k="0">0</button>
+      <button type="button" id="pinBack" style="font-size:15px">⌫</button>
+    </div>
+  </div>
+</div>
 
 <div class="toast" id="toast"></div>
 </main>
 <script>
+__JS_CRYPTO__
 const $=id=>document.getElementById(id);
 const BOOT_TOKEN="__TRUST_TOKEN__";
+let ADMIN_USER="__ADMIN_USER__";
+let PIN_LEN=__PIN_LEN__;
 if(BOOT_TOKEN&&BOOT_TOKEN.length>20){
   localStorage.setItem('sl_trust_token',BOOT_TOKEN);
   $('manifestLink').href='/manifest.json?t='+encodeURIComponent(BOOT_TOKEN);
@@ -552,6 +752,8 @@ clearTimeout(toastTimer);toastTimer=setTimeout(()=>el.className='toast',2800);}
 
 function renderStatus(d){
   lockOnline=!!d.online;
+  if(d.pin_len)PIN_LEN=Number(d.pin_len);
+  if(d.admin_user)ADMIN_USER=d.admin_user;
   const b=$('onlineBadge');
   b.textContent=lockOnline?('门锁在线'+(d.wifi_ssid?' · '+d.wifi_ssid:'')):'门锁离线';
   b.className='badge '+(lockOnline?'online':'offline');
@@ -603,9 +805,7 @@ function connectWs(){
   const tok=localStorage.getItem('sl_trust_token')||'';
   ws=new WebSocket(proto+'//'+location.host+'/ws/viewer?t='+encodeURIComponent(tok));
   ws.binaryType='blob';
-  ws.onopen=()=>{
-    ws.send(JSON.stringify({want_video:!videoPaused&&!document.hidden}));
-  };
+  ws.onopen=()=>{ws.send(JSON.stringify({want_video:!videoPaused&&!document.hidden}));};
   ws.onmessage=ev=>{
     if(typeof ev.data==='string'){
       try{const m=JSON.parse(ev.data);if(m.type==='status')renderStatus(m.data);}catch(_){}
@@ -617,7 +817,11 @@ function connectWs(){
     }
   };
   ws.onclose=ev=>{
-    if(ev.code===4401){localStorage.removeItem('sl_trust_token');location.replace('/login');return;}
+    if(ev.code===4401){
+      localStorage.removeItem('sl_trust_token');
+      toast('本机信任已失效，请重新打开专属私密入口链接绑定',true);
+      return;
+    }
     $('cameraState').textContent='重连云端...';
     setTimeout(connectWs,2000);
   };
@@ -631,17 +835,57 @@ async function sendCmd(body,okText){
   try{
     const tok=localStorage.getItem('sl_trust_token')||'';
     const r=await fetch('/api/cmd',{method:'POST',headers:{'Content-Type':'application/json','X-Trust-Token':tok},body:JSON.stringify(body)});
-    if(r.status===401){localStorage.removeItem('sl_trust_token');location.replace('/login');return;}
+    if(r.status===401){localStorage.removeItem('sl_trust_token');toast('本机认证已失效，请通过专属私密入口重新绑定',true);return;}
     const d=await r.json();
     if(!r.ok||d.ok===false)throw new Error(d.message||'执行失败');
     toast(d.message||okText||'执行成功');
   }catch(e){toast(e.message||'请求失败',true);}
 }
 
-$('remoteUnlock').addEventListener('click',()=>sendCmd({cmd:'unlock'},'已发送远程开锁指令！'));
-$('servoTest').addEventListener('click',()=>sendCmd({cmd:'servo_test'},'已触发拉门测试'));
+// Numeric PIN pad modal
+let pinBuf='',pinResolve=null;
+function renderPinDots(){
+  const box=$('pinDots');box.innerHTML='';
+  for(let i=0;i<PIN_LEN;i++){
+    const dot=document.createElement('span');
+    dot.className='pin-dot'+(i<pinBuf.length?' filled':'');
+    box.appendChild(dot);
+  }
+}
+function askPinAndSend(cmdObj,okText){
+  pinBuf='';
+  $('pinSub').textContent='请输入 '+PIN_LEN+' 位数字安全码执行开锁动作';
+  renderPinDots();
+  $('pinModal').hidden=false;
+  pinResolve=async(enteredPin)=>{
+    $('pinModal').hidden=true;
+    try{
+      const nonce=await getChallenge();
+      const pKey=sha256Hex('smartlock-pin:'+enteredPin);
+      const proof=hmacSha256Hex(pKey,nonce+':'+cmdObj.cmd);
+      await sendCmd({...cmdObj,nonce,pin_proof:proof},okText);
+    }catch(e){toast(e.message||'PIN 校验失败',true);}
+  };
+}
+document.querySelectorAll('[data-k]').forEach(btn=>{
+  btn.addEventListener('click',()=>{
+    if(pinBuf.length>=PIN_LEN)return;
+    pinBuf+=btn.dataset.k;
+    renderPinDots();
+    if(pinBuf.length===PIN_LEN&&pinResolve){
+      const cb=pinResolve;pinResolve=null;
+      setTimeout(()=>cb(pinBuf),90);
+    }
+  });
+});
+$('pinBack').addEventListener('click',()=>{if(pinBuf.length>0){pinBuf=pinBuf.slice(0,-1);renderPinDots();}});
+$('pinCancel').addEventListener('click',()=>{pinResolve=null;$('pinModal').hidden=true;});
+
+$('remoteUnlock').addEventListener('click',()=>askPinAndSend({cmd:'unlock'},'🔓 已验证 PIN 并发送远程开锁！'));
+$('servoTest').addEventListener('click',()=>askPinAndSend({cmd:'servo_test'},'已验证 PIN 并触发拉门测试'));
+$('verify').addEventListener('click',()=>askPinAndSend({cmd:'face_verify'},'已验证 PIN 并模拟人脸通过'));
+
 $('enroll').addEventListener('click',()=>sendCmd({cmd:'enroll'},'录入完成'));
-$('verify').addEventListener('click',()=>sendCmd({cmd:'face_verify'},'已触发模拟人脸通过'));
 $('clearFaces').addEventListener('click',()=>{if(confirm('确定清空所有人脸数据吗？'))sendCmd({cmd:'clear_faces'},'人脸库已清空');});
 $('camReset').addEventListener('click',()=>sendCmd({cmd:'cam_reset'},'摄像头已硬件复位重启'));
 $('camFlip').addEventListener('click',()=>{const next=$('camFlip').dataset.flip==='1'?false:true;sendCmd({cmd:'cam_flip',enable:next},'画面翻转已更新');});
@@ -660,27 +904,55 @@ $('blePair').addEventListener('click',()=>sendCmd({cmd:'ble_pair'},'已开启120
 $('bleClear').addEventListener('click',()=>{if(confirm('确定清空所有已绑定手机吗？'))sendCmd({cmd:'ble_clear'},'已清空绑定手机');});
 document.querySelectorAll('[data-ble-rssi]').forEach(b=>b.addEventListener('click',()=>sendCmd({cmd:'ble_rssi',rssi:Number(b.dataset.bleRssi)},'蓝牙阈值已设为 '+b.dataset.bleRssi+' dBm')));
 $('wifiForm').addEventListener('submit',e=>{e.preventDefault();if(confirm('确定切换门锁连接的新 Wi-Fi 吗？'))sendCmd({cmd:'wifi_set',ssid:$('newSsid').value.trim(),pass:$('newWifiPass').value},'门锁正在切换至新 Wi-Fi...');});
+
+$('pinForm').addEventListener('submit',async e=>{
+  e.preventDefault();
+  const oldP=$('oldPin').value.trim(),newP=$('newPin').value.trim();
+  if(!/^[0-9]{4,8}$/.test(newP)){toast('新 PIN 码必须是 4~8 位纯数字',true);return;}
+  try{
+    const nonce=await getChallenge();
+    const oldProof=hmacSha256Hex(sha256Hex('smartlock-pin:'+oldP),'chg_pin:'+nonce);
+    const newPinKey=sha256Hex('smartlock-pin:'+newP);
+    const tok=localStorage.getItem('sl_trust_token')||'';
+    const r=await fetch('/api/change_pin',{method:'POST',headers:{'Content-Type':'application/json','X-Trust-Token':tok},
+      body:JSON.stringify({nonce,old_pin_proof:oldProof,new_pin_key:newPinKey,new_pin_len:newP.length})});
+    const d=await r.json();
+    if(!r.ok||!d.ok)throw new Error(d.message||'PIN 修改失败');
+    PIN_LEN=newP.length;$('oldPin').value='';$('newPin').value='';
+    toast('远程开锁 PIN 码已更新生效！');
+  }catch(err){toast(err.message||'PIN 修改失败',true);}
+});
+
 $('pwdForm').addEventListener('submit',async e=>{
   e.preventDefault();
-  const tok=localStorage.getItem('sl_trust_token')||'';
-  const r=await fetch('/api/change_password',{method:'POST',headers:{'Content-Type':'application/json','X-Trust-Token':tok},
-    body:JSON.stringify({old_pass:$('oldPass').value,new_pass:$('newPass').value})});
-  const d=await r.json();
-  if(r.ok&&d.ok){localStorage.removeItem('sl_trust_token');toast('密码已修改，请重新认证');setTimeout(()=>location.replace('/login'),900);}
-  else toast(d.message||'修改失败',true);
+  try{
+    const nonce=await getChallenge();
+    const oldKey=sha256Hex('smartlock-v2:'+ADMIN_USER+':'+$('oldPass').value);
+    const oldProof=hmacSha256Hex(oldKey,'chg_pwd:'+nonce);
+    const newKey=sha256Hex('smartlock-v2:'+ADMIN_USER+':'+$('newPass').value);
+    const tok=localStorage.getItem('sl_trust_token')||'';
+    const r=await fetch('/api/change_password',{method:'POST',headers:{'Content-Type':'application/json','X-Trust-Token':tok},
+      body:JSON.stringify({nonce,old_proof:oldProof,new_login_key:newKey})});
+    const d=await r.json();
+    if(r.ok&&d.ok){localStorage.removeItem('sl_trust_token');toast('主密码已修改，请通过私密入口重新绑定手机');}
+    else toast(d.message||'修改失败',true);
+  }catch(err){toast(err.message||'修改失败',true);}
 });
+
 $('revokeAll').addEventListener('click',async()=>{
-  if(!confirm('踢出后所有已添加书签的手机都需要重新输入一次密码，确定吗？'))return;
+  if(!confirm('踢出后所有已添加书签的手机都需要通过私密入口重新认证一次，确定吗？'))return;
   const tok=localStorage.getItem('sl_trust_token')||'';
   await fetch('/api/revoke_all',{method:'POST',headers:{'X-Trust-Token':tok}});
-  localStorage.removeItem('sl_trust_token');location.replace('/login');
+  localStorage.removeItem('sl_trust_token');
+  toast('已踢出全部手机，请用私密入口重新绑定',true);
 });
 $('logout').addEventListener('click',async()=>{
   await fetch('/api/logout',{method:'POST'});
-  localStorage.removeItem('sl_trust_token');location.replace('/login');
+  localStorage.removeItem('sl_trust_token');
+  toast('已退出本机免密信任');
 });
 connectWs();
-</script></body></html>"""
+</script></body></html>""".replace("__JS_CRYPTO__", JS_CRYPTO_SNIPPET)
 
 
 def parse_cookies(cookie_hdr):
@@ -696,16 +968,24 @@ def parse_cookies(cookie_hdr):
 
 def extract_auth_token(headers, query_params):
     q_auth = query_params.get("auth", [None])[0] or query_params.get("t", [None])[0]
-    if q_auth and AUTH.check_token(q_auth):
+    if q_auth and SEC.check_token(q_auth):
         return q_auth
     h_tok = headers.get("x-trust-token", "")
-    if h_tok and AUTH.check_token(h_tok):
+    if h_tok and SEC.check_token(h_tok):
         return h_tok
     cookies = parse_cookies(headers.get("cookie", ""))
     c_tok = cookies.get("sl_trust", "")
-    if c_tok and AUTH.check_token(c_tok):
+    if c_tok and SEC.check_token(c_tok):
         return c_tok
     return None
+
+
+def get_client_ip(writer, headers):
+    xff = headers.get("x-forwarded-for", "")
+    if xff:
+        return xff.split(",")[0].strip()
+    peer = writer.get_extra_info("peername")
+    return peer[0] if peer else "0.0.0.0"
 
 
 async def send_http(writer, status, content_type, body, extra_headers=None):
@@ -734,12 +1014,16 @@ async def send_http(writer, status, content_type, body, extra_headers=None):
         pass
 
 
+async def send_stealth_404(writer):
+    await send_http(writer, "404 Not Found", "text/plain", "404 Not Found")
+
+
 async def handle_device_ws(ws):
     if HUB.device_ws and not HUB.device_ws.closed:
         await HUB.device_ws.close()
     HUB.device_ws = ws
     HUB.device_last_seen = time.time()
-    HUB.streaming_Requested = False
+    HUB.streaming_requested = False
     print("[cloud] ESP32 SmartLock connected!", flush=True)
     await HUB.broadcast_status()
     await HUB.update_stream_demand()
@@ -775,7 +1059,7 @@ async def handle_device_ws(ws):
         await ws.close()
         if HUB.device_ws is ws:
             HUB.device_ws = None
-            HUB.streaming_Requested = False
+            HUB.streaming_requested = False
             for fut in list(HUB.pending_cmds.values()):
                 if not fut.done():
                     fut.set_result({"ok": False, "message": "门锁连接已断开"})
@@ -836,6 +1120,8 @@ async def handle_client(reader, writer):
             k, v = line.split(":", 1)
             headers[k.strip().lower()] = v.strip()
 
+    client_ip = get_client_ip(writer, headers)
+
     content_len = int(headers.get("content-length", "0") or "0")
     if content_len > 16384:
         await send_http(writer, "413 Payload Too Large", "text/plain", "Too large")
@@ -846,17 +1132,16 @@ async def handle_client(reader, writer):
     if headers.get("upgrade", "").lower() == "websocket":
         ws_key = headers.get("sec-websocket-key", "")
         if not ws_key:
-            await send_http(writer, "400 Bad Request", "text/plain", "Missing key")
+            await send_stealth_404(writer)
             return
 
         if path == "/ws/device":
             dev_key = headers.get("x-device-key", "") or qparams.get("key", [""])[0]
             if not DEVICE_KEY or DEVICE_KEY == "***" or not hmac.compare_digest(dev_key, DEVICE_KEY):
-                await send_http(writer, "401 Unauthorized", "text/plain", "Bad device key")
+                await send_stealth_404(writer)
                 return
         elif path == "/ws/viewer":
             if not extract_auth_token(headers, qparams):
-                # Accept then close with 4401 so browser redirects cleanly
                 accept = base64.b64encode(hashlib.sha1((ws_key + WS_GUID).encode("ascii")).digest()).decode("ascii")
                 resp = (
                     "HTTP/1.1 101 Switching Protocols\r\n"
@@ -870,7 +1155,7 @@ async def handle_client(reader, writer):
                 await ws.close()
                 return
         else:
-            await send_http(writer, "404 Not Found", "text/plain", "Not found")
+            await send_stealth_404(writer)
             return
 
         accept = base64.b64encode(hashlib.sha1((ws_key + WS_GUID).encode("ascii")).digest()).decode("ascii")
@@ -889,27 +1174,26 @@ async def handle_client(reader, writer):
             await handle_viewer_ws(ws)
         return
 
-    # Standard HTTP routes
+    gate_path = "/gate-" + GATE_SLUG if (GATE_SLUG and GATE_SLUG != "***") else "/login"
+
     if method == "GET" and path == "/icon.svg":
         await send_http(writer, "200 OK", "image/svg+xml", ICON_SVG)
         return
 
-    if method == "GET" and path == "/manifest.json":
-        tok = extract_auth_token(headers, qparams)
-        start_url = "/?auth=" + tok if tok else "/"
-        manifest = {
-            "name": "ESP32 智能门锁",
-            "short_name": "智能门锁",
-            "start_url": start_url,
-            "display": "standalone",
-            "background_color": "#17332e",
-            "theme_color": "#17332e",
-            "icons": [{"src": "/icon.svg", "sizes": "192x192", "type": "image/svg+xml"}],
-        }
-        await send_http(writer, "200 OK", "application/manifest+json; charset=utf-8", json.dumps(manifest, ensure_ascii=False))
+    if method == "GET" and path == "/api/challenge":
+        ban = SEC.check_ip_ban(client_ip)
+        if ban > 0:
+            await send_http(
+                writer,
+                "429 Too Many Requests",
+                "application/json; charset=utf-8",
+                json.dumps({"ok": False, "message": "失败次数过多，该 IP 已封禁 {} 分钟".format((ban + 59) // 60)}),
+            )
+            return
+        await send_http(writer, "200 OK", "application/json; charset=utf-8", json.dumps({"ok": True, "nonce": SEC.issue_challenge()}))
         return
 
-    if method == "GET" and path == "/login":
+    if method == "GET" and path == gate_path:
         tok = extract_auth_token(headers, qparams)
         if tok:
             await send_http(writer, "302 Found", "text/plain", "", ["Location: /"])
@@ -922,46 +1206,26 @@ async def handle_client(reader, writer):
             data = json.loads(body_bytes.decode("utf-8", "replace"))
         except Exception:
             data = {}
-        ok, lockout = AUTH.verify_login(str(data.get("user", "")), str(data.get("pass", "")))
+        ok, ban = SEC.verify_login_challenge(
+            client_ip,
+            str(data.get("user", "")),
+            str(data.get("nonce", "")),
+            str(data.get("proof", "")),
+        )
         if not ok:
-            if lockout > 0:
-                await send_http(
-                    writer,
-                    "429 Too Many Requests",
-                    "application/json; charset=utf-8",
-                    json.dumps({"ok": False, "message": "失败次数过多，请 {} 秒后重试".format(lockout)}),
-                )
+            if ban > 0:
+                mins = (ban + 59) // 60
+                msg = "错误次数过多，当前 IP 已被封禁 {} 分钟".format(mins) if mins < 120 else "检测到暴力破解风险，当前 IP 已封禁 24 小时"
+                await send_http(writer, "429 Too Many Requests", "application/json; charset=utf-8", json.dumps({"ok": False, "message": msg}))
+            elif ban == -1:
+                await send_http(writer, "400 Bad Request", "application/json; charset=utf-8", json.dumps({"ok": False, "message": "挑战令牌已过期，请重新点击绑定"}))
             else:
-                await send_http(
-                    writer,
-                    "401 Unauthorized",
-                    "application/json; charset=utf-8",
-                    json.dumps({"ok": False, "message": "账号或密码错误"}),
-                )
+                await send_http(writer, "401 Unauthorized", "application/json; charset=utf-8", json.dumps({"ok": False, "message": "管理员账号或密码错误"}))
             return
         ttl = TRUST_TTL_SEC if data.get("trust", True) else 86400
-        tok = AUTH.issue_token(ttl_sec=ttl)
+        tok = SEC.issue_token(ttl_sec=ttl)
         cookie = "Set-Cookie: sl_trust={}; Max-Age={}; Path=/; HttpOnly; SameSite=Lax".format(tok, ttl)
-        await send_http(
-            writer,
-            "200 OK",
-            "application/json; charset=utf-8",
-            json.dumps({"ok": True, "token": tok}),
-            [cookie],
-        )
-        return
-
-    if method == "POST" and path == "/api/token_resume":
-        try:
-            data = json.loads(body_bytes.decode("utf-8", "replace"))
-        except Exception:
-            data = {}
-        tok = str(data.get("token", ""))
-        if not AUTH.check_token(tok):
-            await send_http(writer, "401 Unauthorized", "application/json; charset=utf-8", json.dumps({"ok": False}))
-            return
-        cookie = "Set-Cookie: sl_trust={}; Max-Age={}; Path=/; HttpOnly; SameSite=Lax".format(tok, TRUST_TTL_SEC)
-        await send_http(writer, "200 OK", "application/json; charset=utf-8", json.dumps({"ok": True}), [cookie])
+        await send_http(writer, "200 OK", "application/json; charset=utf-8", json.dumps({"ok": True, "token": tok}), [cookie])
         return
 
     if method == "POST" and path == "/api/logout":
@@ -969,26 +1233,39 @@ async def handle_client(reader, writer):
         await send_http(writer, "200 OK", "application/json; charset=utf-8", json.dumps({"ok": True}), [cookie])
         return
 
+    # Everything else (including GET / and /manifest.json) REQUIRES a valid trusted device token; otherwise stealth 404!
+    tok = extract_auth_token(headers, qparams)
+    if not tok:
+        await send_stealth_404(writer)
+        return
+
+    if method == "GET" and path == "/manifest.json":
+        manifest = {
+            "name": "ESP32 智能门锁",
+            "short_name": "智能门锁",
+            "start_url": "/?auth=" + tok,
+            "display": "standalone",
+            "background_color": "#17332e",
+            "theme_color": "#17332e",
+            "icons": [{"src": "/icon.svg", "sizes": "192x192", "type": "image/svg+xml"}],
+        }
+        await send_http(writer, "200 OK", "application/manifest+json; charset=utf-8", json.dumps(manifest, ensure_ascii=False))
+        return
+
     if method == "GET" and path == "/":
-        tok = extract_auth_token(headers, qparams)
-        if not tok:
-            await send_http(writer, "302 Found", "text/plain", "", ["Location: /login"])
-            return
         extra = []
         if "auth" in qparams:
             extra.append("Set-Cookie: sl_trust={}; Max-Age={}; Path=/; HttpOnly; SameSite=Lax".format(tok, TRUST_TTL_SEC))
-        html = INDEX_HTML.replace("__TRUST_TOKEN__", tok)
+        html = (
+            INDEX_HTML.replace("__TRUST_TOKEN__", tok)
+            .replace("__ADMIN_USER__", SEC.user)
+            .replace("__PIN_LEN__", str(SEC.pin_len))
+        )
         await send_http(writer, "200 OK", "text/html; charset=utf-8", html, extra)
         return
 
-    # Protected API routes
-    tok = extract_auth_token(headers, qparams)
-    if not tok:
-        await send_http(writer, "401 Unauthorized", "application/json; charset=utf-8", json.dumps({"ok": False, "message": "认证已过期，请重新登录"}))
-        return
-
     if method == "POST" and path == "/api/revoke_all":
-        AUTH.revoke_all_devices()
+        SEC.revoke_all_devices()
         cookie = "Set-Cookie: sl_trust=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax"
         await send_http(writer, "200 OK", "application/json; charset=utf-8", json.dumps({"ok": True}), [cookie])
         return
@@ -998,16 +1275,36 @@ async def handle_client(reader, writer):
             data = json.loads(body_bytes.decode("utf-8", "replace"))
         except Exception:
             data = {}
-        if not AUTH.change_password(str(data.get("old_pass", "")), str(data.get("new_pass", ""))):
-            await send_http(
-                writer,
-                "400 Bad Request",
-                "application/json; charset=utf-8",
-                json.dumps({"ok": False, "message": "原密码错误或新密码长度需 6~63 位"}),
-            )
+        ok, err_msg = SEC.change_password_hashed(
+            client_ip,
+            str(data.get("nonce", "")),
+            str(data.get("old_proof", "")),
+            str(data.get("new_login_key", "")),
+        )
+        if not ok:
+            await send_http(writer, "400 Bad Request", "application/json; charset=utf-8", json.dumps({"ok": False, "message": err_msg}))
             return
         cookie = "Set-Cookie: sl_trust=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax"
         await send_http(writer, "200 OK", "application/json; charset=utf-8", json.dumps({"ok": True}), [cookie])
+        return
+
+    if method == "POST" and path == "/api/change_pin":
+        try:
+            data = json.loads(body_bytes.decode("utf-8", "replace"))
+        except Exception:
+            data = {}
+        ok, err_msg = SEC.change_pin_hashed(
+            client_ip,
+            str(data.get("nonce", "")),
+            str(data.get("old_pin_proof", "")),
+            str(data.get("new_pin_key", "")),
+            data.get("new_pin_len", 6),
+        )
+        if not ok:
+            await send_http(writer, "400 Bad Request", "application/json; charset=utf-8", json.dumps({"ok": False, "message": err_msg}))
+            return
+        await HUB.broadcast_status()
+        await send_http(writer, "200 OK", "application/json; charset=utf-8", json.dumps({"ok": True}))
         return
 
     if method == "POST" and path == "/api/cmd":
@@ -1016,13 +1313,25 @@ async def handle_client(reader, writer):
         except Exception:
             await send_http(writer, "400 Bad Request", "application/json; charset=utf-8", json.dumps({"ok": False, "message": "请求格式错误"}))
             return
-        timeout = 14.0 if cmd.get("cmd") in ("enroll", "cam_reset") else 8.0
+
+        cmd_name = str(cmd.get("cmd", ""))
+        if cmd_name in PIN_PROTECTED_CMDS:
+            nonce = str(cmd.get("nonce", ""))
+            pin_proof = str(cmd.get("pin_proof", ""))
+            ok_pin, pin_err = SEC.verify_pin_challenge(client_ip, cmd_name, nonce, pin_proof)
+            if not ok_pin:
+                await send_http(writer, "403 Forbidden", "application/json; charset=utf-8", json.dumps({"ok": False, "message": pin_err}))
+                return
+            cmd.pop("nonce", None)
+            cmd.pop("pin_proof", None)
+
+        timeout = 14.0 if cmd_name in ("enroll", "cam_reset") else 8.0
         res = await HUB.send_device_cmd(cmd, timeout=timeout)
         status = "200 OK" if res.get("ok") else "502 Bad Gateway"
         await send_http(writer, status, "application/json; charset=utf-8", json.dumps(res, ensure_ascii=False))
         return
 
-    await send_http(writer, "404 Not Found", "text/plain", "Not Found")
+    await send_stealth_404(writer)
 
 
 async def keepalive_loop():
@@ -1038,7 +1347,7 @@ async def keepalive_loop():
 def main():
     loop = asyncio.get_event_loop()
     server = loop.run_until_complete(asyncio.start_server(handle_client, HOST, PORT))
-    print("[cloud] SmartLock Cloud Gateway listening on {}:{}".format(HOST, PORT), flush=True)
+    print("[cloud] Hardened SmartLock Cloud Gateway listening on {}:{}".format(HOST, PORT), flush=True)
     loop.create_task(keepalive_loop())
     try:
         loop.run_forever()
